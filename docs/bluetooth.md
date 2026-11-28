@@ -1,9 +1,9 @@
 # SessionKeys over Bluetooth
 
-Status: **a prototype that has never touched the pad or a radio.** The logic
-is tested on the Mac with stand-ins; everything about the real board, the real
-radio and macOS permissions is still to be tried. The last two sections say
-exactly what is checked and how to try the rest safely.
+Status: **working on the real pad since 2026-11-28.** The pad runs on a
+battery with no cable and talks to the Mac over Bluetooth; the helper that
+starts at login switches between USB and Bluetooth by itself. What was
+measured, and what is still untested, is listed near the end.
 
 ## The design in one minute
 
@@ -24,47 +24,63 @@ exactly what is checked and how to try the rest safely.
   and exchanges lines with it. If Bluetooth misbehaves, only the bridge dies;
   the helper logs why and carries on.
 
-Files: `firmware/padlink.py` (new, the pad's link), `firmware/code.py` (now
-uses it), `firmware/ble_memtest.py` (memory check), `host/transport.py`,
-`host/ble_bridge.py`, `tests/test_link.py`.
+Files: `firmware/padlink.py` (the pad's link), `firmware/code.py` (uses it),
+`firmware/ble_memtest.py` (memory check), `host/transport.py`,
+`host/ble_bridge.py`, `host/ble_launcher.c` and `host/make_ble_app.sh` (the
+launcher app, see "macOS permission"), `tests/test_link.py`.
 
 ## Memory
 
-This was the main worry: the pad has about 42 KB free.
+This was the main worry, and it fits. Measured on the pad:
+
+| State | Free memory |
+|---|---|
+| USB-only program, before any of this | about 42,000 bytes |
+| Bluetooth program, radio on, nothing connected | about 34,000 |
+| Connected over Bluetooth, battery gauge included | about 28,000, steady |
 
 - The pad code does **not** use the `adafruit_ble` library. It calls the
   built-in `_bleio` module directly. Compiled, the parts of `adafruit_ble`
-  needed for a UART service come to about 18.9 KB of bytecode (nine files,
-  measured with `mpy-cross`), which would have to sit in RAM. `padlink.py`
+  needed for a UART service come to about 18.9 KB of bytecode; `padlink.py`
   compiles to about 3.3 KB.
-- On top of that the pad allocates a 1 KB receive buffer, two 255-byte
-  advertising buffers (CircuitPython does this itself on the first
-  advertisement) and a handful of small objects.
-- The Bluetooth radio stack's own memory is set aside when CircuitPython is
-  built, outside the 42 KB, so switching the radio on does not take from it.
-- **Estimate: 5 to 8 KB in total**, leaving roughly 34 to 37 KB. That is an
-  estimate from file sizes and source reading, not a measurement.
-  `ble_memtest.py` gives the real number in one minute (test plan, step 2).
-- With no key in `settings.toml` the only cost is the 3 to 4 KB of code; no
-  radio objects are created.
-- If setting up Bluetooth fails for any reason, including running out of
-  memory, the pad prints `bluetooth off: ...` and runs on USB as before.
+- `ble_memtest.py` on its own measured 1,888 bytes for setting up the radio
+  and 544 bytes for 20 seconds of advertising. It cannot measure the cost of
+  loading `padlink.py` itself (the board grows its memory pool at that moment,
+  so the before/after numbers come out negative).
+- With no key in `settings.toml` only the code is loaded; no radio objects
+  are created.
+- If setting up Bluetooth fails for any reason the pad prints
+  `bluetooth off: ...` and runs on USB as before.
+
+**Free memory is not the whole story: it also has to be in one piece.** On
+2026-11-28 the pad stopped at start-up with `MemoryError: memory allocation
+failed, allocating 1784 bytes` although about 34 KB was free. The program's
+table of global names had to grow (from 151 to 223 slots) half-way through
+start-up, which needs one unbroken 1.8 KB block, and the screen objects had
+already cut the free memory into smaller pieces. It happened on some starts
+and not others. The fix is at the very top of `code.py`: it adds and removes
+200 spare names so the table reaches its full size while memory is still
+empty. If the program ever passes about 220 global names the same error will
+come back; raise that number then, or use fewer globals.
+
+Two safety nets were added at the same time. The pad restarts itself after
+any error (`supervisor.set_next_code_file(None, reload_on_error=True)`), and
+after such a restart it sends the last lines of the error to the Mac, which
+logs `the pad restarted itself after an error: ...`.
 
 ## How fast is a key press?
 
 Bluetooth Low Energy devices only talk at fixed moments, one "connection
 interval" apart. A key press waits for the next such moment.
 
-- CircuitPython asks the Mac for a **15 ms** interval as soon as it connects
-  (this is in its source). The Mac decides. If it agrees, a press waits 0 to
-  15 ms, about 8 ms on average. If it refuses, the interval stays at whatever
-  macOS chose; people report around 30 ms, which I could not confirm.
-- The pad prints the real value on its USB console when the Mac connects:
-  `bluetooth: Mac connected, interval 15.0 ms, packet 180 bytes`.
+- **Measured: macOS grants a 30 ms interval.** CircuitPython asks for 15 ms;
+  the pad's console reports `bluetooth: Mac connected, interval 30.0 ms,
+  packet 509 bytes`. So a press waits 0 to 30 ms, about 15 ms on average.
 - Everything else is as on USB: the key's 20 ms debounce, the pad's loop, the
-  helper. So expect push-to-talk to start roughly 10 to 30 ms later than on
-  the cable. That should not be noticeable for dictation, but it has to be
-  tried.
+  helper.
+- **In use it feels the same as the cable.** Holding the talk key, the double
+  tap for hands-free dictation, the jump key and the answer buttons were all
+  tried over Bluetooth and reported as fine.
 - A lost packet is resent by the radio automatically at the next interval, so
   `PTT0` is not lost while the link is up. If the link itself dies while the
   key is held, three things release Fn: the bridge reports the disconnect at
@@ -74,8 +90,9 @@ interval" apart. A key press waits for the next such moment.
 
 ## Splitting lines into packets
 
-One Bluetooth packet carries 20 bytes by default and usually about 180 once
-the Mac and pad have agreed on a bigger size (the "MTU"). A status line is a
+One Bluetooth packet carries 20 bytes by default and more once the Mac and
+pad have agreed on a bigger size (the "MTU"). With this Mac they agree on 509
+bytes, and the code caps what it uses at 180. A status line is a
 few hundred bytes, so:
 
 - Both sides cut what they send into pieces no larger than the agreed size,
@@ -134,37 +151,49 @@ button is pressed during the blue blink at start-up.)
 
 ## macOS permission
 
-macOS only lets a program use Bluetooth if the app "responsible" for it has
-permission, and it kills (signal 6) a program whose app does not even declare
-that it wants Bluetooth.
+macOS only lets a program use Bluetooth if the app "responsible" for it
+declares that it wants Bluetooth and the user has allowed it. What happens
+otherwise depends on how the program was started. All of this was observed on
+this Mac:
 
-- **Run from Terminal:** Terminal is the responsible app. The first run shows
-  "Terminal would like to use Bluetooth". Allow it, or switch it on later in
+- **Started from a terminal** (Terminal, or the Claude app's terminal panel):
+  the terminal app is responsible. It works once that app is allowed in
   **System Settings > Privacy & Security > Bluetooth**.
-- **Run by the LaunchAgent:** the responsible app is Homebrew's Python itself.
-  Its `Info.plist` on this Mac does not contain the Bluetooth declaration
-  (`NSBluetoothAlwaysUsageDescription`; I checked the file). So I expect macOS
-  to kill the bridge rather than ask. **This is the biggest open question on
-  the Mac side.** If it happens, the helper logs `macOS stopped the Bluetooth
-  bridge (signal 6)`, waits 30 seconds between tries, and with `--auto` keeps
-  working over USB.
-- If it does get killed, the options are, in order of effort: keep the helper
-  in a Terminal window while testing; try adding "Python" by hand with the +
-  button in the Bluetooth privacy list; or wrap the helper in a small app
-  bundle that declares Bluetooth use and start that at login instead. None of
-  these has been tried.
-- The helper's existing Accessibility permission (for the Fn key) is separate
-  and unchanged.
+- **Started by the LaunchAgent with plain Python:** nothing is killed and
+  nothing is asked. macOS just shows the program no devices at all, so the
+  log says `pad not found, retrying` for ever while a scan from a terminal
+  sees the pad. Homebrew's Python has no Bluetooth declaration, so macOS has
+  nothing to put in a permission question.
+- **Started from a sandboxed tool** (an assistant's shell command): the
+  bridge is killed with signal 6. The helper logs `macOS stopped the
+  Bluetooth bridge (signal 6)`.
 
-The bridge needs `bleak`. Nothing was installed system-wide. Make a private
-environment in the project folder, which the helper finds by itself:
+**The fix in use: a small launcher app.** `host/make_ble_app.sh` builds
+`~/.sessionkeys/SessionKeys Bluetooth.app` from `host/ble_launcher.c`. Its
+`Info.plist` carries the Bluetooth declaration. The launcher makes that app
+responsible for itself and then runs the project's Python with the same
+arguments, input and output. `transport.py` starts the bridge through the
+launcher whenever it exists. Only the bridge goes through it, so the helper's
+Accessibility permission (for the Fn key) is untouched.
+
+The first time the bridge runs this way macOS asks "SessionKeys Bluetooth
+would like to use Bluetooth". Allow it once. To change it later: **System
+Settings > Privacy & Security > Bluetooth**.
+
+Set-up on a new Mac, or after moving the project folder:
 
     cd ~/Developments/SessionKeys
     /opt/homebrew/bin/python3 -m venv .venv      # skip if .venv already exists
     .venv/bin/pip install bleak
+    sh host/make_ble_app.sh
 
-(`.venv/` is already ignored by git. To use a different Python, set
-`SESSIONKEYS_BLE_PYTHON` to its path.)
+(`.venv/` is ignored by git. The launcher has the path of `.venv`'s Python
+built in, which is why it must be rebuilt after a move. To bypass it, set
+`SESSIONKEYS_BLE_PYTHON` to a Python of your choice.)
+
+The LaunchAgent (`~/Library/LaunchAgents/com.sessionkeys.helper.plist`) runs
+`host/sessionkeys.py --auto`: USB when the cable is in, Bluetooth when it is
+not. Switching takes up to about 10 seconds after the cable is pulled.
 
 ## Battery notes
 
@@ -200,8 +229,17 @@ environment in the project folder, which the helper finds by itself:
   a milliamp or less on average (an estimate, not measured).
 - The firmware no longer writes to USB when no computer is on the cable, so a
   pad on battery cannot stall on a full USB buffer.
+- **Battery gauge (built).** A small battery symbol sits in a dark chip in the
+  top-right corner of every page. White fill = on battery, amber = 20% or
+  less, red = 10% or less, green = a computer is on the USB cable. It is read
+  from `board.VOLTAGE_MONITOR` every 30 seconds and printed on the console
+  with the free memory. While the cable is in it shows the charging voltage,
+  so it reads close to 100%; the true level appears after unplugging.
+- **Running on a battery is confirmed** (a LiPo on the Feather's JST socket,
+  cable out, pad working over Bluetooth). How long a charge lasts has not been
+  timed.
 
-## Test plan for the pad (do these in order; stop at the first surprise)
+## Test plan for the pad (kept for reference; steps 1 to 5, 8 and 9 are done)
 
 Nothing below changes how the pad works today until step 3, and step 3 can be
 undone by copying one file back.
@@ -276,59 +314,56 @@ instead of the Mac). Watch `~/Library/Logs/sessionkeys.log`. If it says
 connected, let it charge, then unplug USB. The pad should carry on over
 Bluetooth. Time how long a full charge lasts.
 
-## What is verified and what is only reasoned
+## What is verified and what is still open
 
-**Verified on the Mac (by running it):**
-- All Python files compile; the three firmware files also pass MicroPython's
-  compiler (`mpy-cross`), which catches most syntax CircuitPython would
-  reject. It is not CircuitPython's own compiler.
-- `tests/test_link.py`, 30 checks: lines survive any packet cuts; the key
-  check; wrong key refused on both sides; forged, altered, replayed and
-  cross-connection replayed lines dropped; a stranger gets nothing and is
-  hung up on while USB keeps working; USB ignored while a trusted Mac is
-  connected and used again afterwards; advertising restarts after every
-  disconnect; radio errors and a failed set-up never stop the pad's loop; the
-  helper's loop still releases Fn on disconnect and reconnects after 8 silent
-  seconds; the 2-second Fn release over Bluetooth; the USB transport against
-  a pretend serial port; and the helper, the real bridge program and the
-  pad's link code working together with a pretend radio, including drop,
-  reconnect, a bridge killed with signal 6 and a missing `bleak`.
-- The tests found and fixed one real bug: the pad used to throw away the
-  Mac's first message if it arrived before the pad noticed the connection.
-- `bleak` 3.1.0 installs for Python 3.14 and has the calls the bridge uses.
-- `sessionkeys.py --once` still works.
+**Verified on the real pad and Mac (2026-11-28):**
+- Memory: the figures in "Memory" above.
+- A real connection: found in 2 to 5 seconds, key check passed, 30 ms
+  interval, 509-byte packets agreed.
+- Screen updates, the talk key (hold and double tap), the jump key, answer
+  buttons and a reply button, all over Bluetooth, reported as feeling the
+  same as USB.
+- The pad restarting (new code loaded) and the Mac reconnecting by itself
+  within about 10 seconds.
+- Battery power with the cable out.
+- The login helper in `--auto` mode: USB with the cable in, Bluetooth through
+  the launcher app with it out, switching when the cable is pulled.
+- The USB path of the rewritten helper loop against the real pad.
 
-**Read in the CircuitPython 10.3.2 source, not run:**
-- `hashlib` (SHA-256) and `aesio` are built into the nRF52840 build.
-- Pairing is fixed to no passkey / no secure connections; a bond switches the
-  BLE workflow on at the next boot.
-- The radio stack's memory is reserved outside the Python heap; the first
-  advertisement allocates two 255-byte buffers; a full receive buffer drops
-  new bytes; advertising must be stopped before it can be started again;
-  notifications are retried when the send queue is full; the board asks for a
-  15 ms interval and a 4 second link timeout on connecting.
+**Verified on the Mac by running the tests** (`python3 tests/test_link.py`,
+30 checks): lines survive any packet cuts; the key check; a wrong key refused
+on both sides; forged, altered and replayed lines dropped; a stranger gets
+nothing and is hung up on while USB keeps working; advertising restarts after
+every disconnect; radio errors never stop the pad's loop; Fn is released on
+disconnect and after 2 silent seconds over Bluetooth; the helper, the real
+bridge program and the pad's link code working together with a pretend radio.
+The tests found one real bug before the pad was ever involved: the pad used
+to throw away the Mac's first message if it arrived early.
 
-**Only reasoned or estimated:**
-- The 5 to 8 KB memory cost and that it fits beside the display code.
-- That macOS accepts the 15 ms interval; the latency figures.
-- That the LaunchAgent's Python gets killed for lacking the Bluetooth
-  declaration, and which workaround is best.
-- All battery numbers.
-- That the stand-in radio in the tests behaves like the real one.
+**Read in the CircuitPython 10.3.2 source, not run:** pairing is fixed to no
+passkey; a bond switches the BLE workflow on at the next boot; the radio
+stack's memory is outside the Python heap; notifications are retried while
+the send queue is full, up to the 4 second link timeout.
 
-**Not tested at all:** anything on the pad; any real Bluetooth traffic; the
-real `bleak` path in `ble_bridge.py` (scan, connect, sizes, sleep and wake);
-macOS permission prompts; the helper's USB path against the real pad after
-the change (only against a pretend port); `--auto` switching with a real
-cable; battery operation; the LITE wire.
+**Still not tested:**
+- Mac sleep and wake, and walking out of range and back.
+- Turning the Mac's Bluetooth off and on, including while the talk key is
+  held.
+- Many reconnects in a row while watching free memory.
+- A stranger's phone connecting (it should be hung up on after 5 seconds),
+  and a wrong key on the Mac. Both are covered only by the tests.
+- How long a battery charge lasts.
+- The LITE wire for dimming the backlight.
 
 ## Open questions
 
-1. Does Bluetooth work from the LaunchAgent, or only from Terminal?
-2. What interval does macOS really grant, and does push-to-talk feel the same?
-3. Real free memory after step 4, and does it stay flat over many reconnects?
-4. Does the pad's loop ever stall when the Mac vanishes in mid-send? (The
+1. **Short drops.** The log shows `bluetooth link dropped: the pad went away`
+   followed by a reconnect about 2 seconds later, twice in ten minutes of use,
+   with no crash report from the pad. The cause is not known. During a drop
+   the screen pauses, and a held talk key would let go early.
+2. Does the pad's loop ever stall when the Mac vanishes in mid-send? (The
    board retries a notification until its 4 second link timeout.)
-5. Is it acceptable that text is readable to a nearby sniffer, or should
+3. Is it acceptable that text is readable to a nearby sniffer, or should
    encryption be added?
-6. Should the pad show which link is in use (a small "BT" on the band)?
+4. Should the pad show which link is in use? (The gauge's green fill already
+   means "a computer is on the cable".)
