@@ -248,6 +248,7 @@ class BleTransport:
     kind = "ble"
     announce_search = False     # being out of range is normal; do not fill the log
     BRIDGE_SILENT = 45          # seconds without a word before the bridge is restarted
+    REFIND_WAIT = 20            # seconds to look again after a drop before a fresh bridge
     RESTART_WAIT = 30           # seconds to wait after the bridge has failed
 
     def __init__(self, key, log=print, command=None):
@@ -261,6 +262,7 @@ class BleTransport:
         self.events = []
         self.heard = 0.0
         self.not_before = 0.0
+        self.dropped_at = 0.0       # when a working link was last hung up
 
     # -- the bridge process
     def _start_bridge(self):
@@ -380,6 +382,13 @@ class BleTransport:
             self.log("bluetooth: the bridge has gone quiet, restarting it")
             self.stop()
             return None
+        elif self.dropped_at and now - self.dropped_at > self.REFIND_WAIT:
+            # Seen in use: after a dropped link the same bridge could not find
+            # the pad again for minutes, while a fresh one found it at once.
+            self.log("bluetooth: pad not found again after a drop, restarting the bridge")
+            self.dropped_at = 0.0
+            self.stop()
+            return None
         # Wait a few seconds for the bridge to report a radio connection.
         described = self._wait_for("U", 5)
         if described is None:
@@ -397,6 +406,7 @@ class BleTransport:
                           "settings.toml the key from --ble-key?)" % error)
         described = described.decode("utf-8", "replace")
         self.ready = True
+        self.dropped_at = 0.0
         return "bluetooth, " + described
 
     def send(self, line):
@@ -427,6 +437,7 @@ class BleTransport:
         self.up = self.ready = False
         self.events = []
         if self.process and was_up:
+            self.dropped_at = self.dropped_at or time.time()
             try:
                 self._tell(b"R")
             except OSError:
