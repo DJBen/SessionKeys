@@ -56,6 +56,15 @@ from fourwire import FourWire
 # ---- Wiring ---------------------------------------------------------------
 TALK_PIN, TALK_PIXEL = board.D12, 1     # push-to-talk key and its light
 JUMP_PIN, JUMP_PIXEL = board.D11, 0     # jump key and its light
+# If this program ever stops with an error, start it again instead of sitting
+# on an error screen (on battery nobody may be there to press reset). The
+# error text is kept and reported to the Mac once the link is back.
+supervisor.set_next_code_file(None, reload_on_error=True)
+last_crash = supervisor.get_previous_traceback()
+if last_crash:
+    print("previous run stopped with:\n" + last_crash)
+    last_crash = " | ".join(last_crash.strip().split("\n")[-3:])[-180:]
+
 PIXEL_PIN = board.A0
 
 
@@ -920,6 +929,9 @@ while True:
     if now - last_heartbeat > (0.5 if talk_down and link.ble else 2):
         last_heartbeat = now
         send("H%d" % page)           # also tells the Mac which page is showing
+        if last_crash and connected:
+            send("E " + last_crash)
+            last_crash = None
         beats += 1
         gc.collect()
         if beats % 15 == 0:          # every 30 s, for the USB console

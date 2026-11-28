@@ -802,7 +802,9 @@ class Watcher:
 
 
 def handle_line(line, current, view, send, queue):
-    if line[:2] == "Q " and line[2:].isdigit():      # a row on the queue page
+    if line[:2] == "E ":                             # the pad restarted after an error
+        log("the pad restarted itself after an error:", line[2:])
+    elif line[:2] == "Q " and line[2:].isdigit():      # a row on the queue page
         index = int(line[2:])
         if index < len(queue):
             log("queue ->", queue[index].get("title"))
