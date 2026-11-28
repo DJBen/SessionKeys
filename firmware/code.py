@@ -544,11 +544,8 @@ def paint_band():
         elif scene == "talk":
             left, right = "LISTENING", ""
         elif scene == "draft":
-            if draft_words < 0:          # the Mac's word for "a suggestion"
-                left, right = "SUGGESTION", ""
-            else:
-                left = "READY TO SEND"
-                right = "%d word%s" % (draft_words, "" if draft_words == 1 else "s")
+            left = "READY TO SEND"
+            right = "%d word%s" % (draft_words, "" if draft_words == 1 else "s")
         elif scene == "stopped":
             left, right = "STOPPED", age
         else:
@@ -605,9 +602,9 @@ def render_now():
         # What is typed or dictated in Claude's prompt box, to check at a
         # glance before sending it.
         activity.text = ""
-        info_line.text = "" if draft_words < 0 else "The bottom key sends it too"
+        info_line.text = "The bottom key sends it too"
         info_line.color = accent
-        replies = ("", "", "USE IT") if draft_words < 0 else ("CLEAR", "", "SEND")
+        replies = ("CLEAR", "", "SEND")
     elif scene == "off":
         activity.text = ""
         info_line.text = ""
@@ -733,7 +730,7 @@ def show_draft(words, count):
     global draft, draft_words
     if words == draft and count == draft_words:
         return False
-    appeared = bool(words) and not draft and count >= 0
+    appeared = bool(words) and not draft
     draft, draft_words = words, count
     if appeared and page != NOW:
         show_page(NOW)
@@ -910,16 +907,10 @@ def handle_tap(x, y):
         if scene == "draft":
             # CLEAR and SEND act on the Mac's prompt box; other taps do nothing.
             for index in (0, 2):
-                if draft_words < 0 and not index:
-                    continue                 # a suggestion has no CLEAR button
                 if inside(REPLY_BOXES[index], x, y) and time.monotonic() >= reply_lock_until:
                     reply_lock_until = time.monotonic() + 1.5
-                    if draft_words < 0:
-                        send("G")
-                        band_text.text = "FETCHING..."
-                    else:
-                        send("X" if index else "C")
-                        band_text.text = "SENDING..." if index else "CLEARING..."
+                    send("X" if index else "C")
+                    band_text.text = "SENDING..." if index else "CLEARING..."
                     note_until = time.monotonic() + 2
                     return True
             return False
@@ -1061,7 +1052,7 @@ while True:
             pixels[JUMP_PIXEL] = (0, 0, 0)
         elif not ask.hidden:
             pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
-        elif scene == "draft" and draft_words >= 0:
+        elif scene == "draft":
             pixels[JUMP_PIXEL] = (0, 150, 190)      # this key will send the draft
         elif attention:
             pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))

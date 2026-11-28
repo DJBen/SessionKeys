@@ -694,41 +694,6 @@ class ClaudeWindow:
         finally:
             self.keys.cf.CFRelease(app)
 
-    def empty_box_notes(self):
-        """For --log-hints: how Claude's prompt box describes itself while it
-        is empty (its grey hint and any text shown inside it), to learn how a
-        suggested prompt appears. Returns None if the box holds typed text."""
-        found = self.prompt()
-        if found is None or found[0]:
-            return None
-        cf = self.keys.cf
-        cf.CFArrayGetCount.restype = ctypes.c_long
-        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-        app = self.keys.ax.AXUIElementCreateApplication(self.claude_pid)
-        box = self._attribute(app, "AXFocusedUIElement") if app else None
-        # Look around the box as well as inside it: start three levels up.
-        top = box
-        for _ in range(3):
-            top = (self._attribute(top, "AXParent") if top else None) or top
-        notes, stack = ["hint=%r" % found[1][:100]], [(top, 0)] if top else []
-        seen = 0
-        while stack and len(notes) < 14 and seen < 300:
-            element, depth = stack.pop()
-            seen += 1
-            role = self._text(self._attribute(element, "AXRole")) or "?"
-            for name in ("AXValue", "AXTitle", "AXDescription", "AXHelp"):
-                words = self._text(self._attribute(element, name))
-                if words and words.strip() and words.strip() != "Prompt":
-                    # Only the first few letters and the length are kept.
-                    notes.append("%s.%s=%r(%d)" % (role[2:], name[2:], words.strip()[:24], len(words.strip())))
-            children = self._attribute(element, "AXChildren") if depth < 8 else None
-            if children:
-                for i in range(cf.CFArrayGetCount(children)):
-                    stack.append((cf.CFArrayGetValueAtIndex(children, i), depth + 1))
-        return "; ".join(notes)
-
     def prompt_waiting(self):
         """True when Claude is in front and its focused prompt box has text."""
         found = self.prompt()
@@ -820,27 +785,13 @@ claude_window = ClaudeWindow(fn_key)
 DRAFT_CHARS = 186    # how much of the prompt box the pad shows: five lines
 
 
-SUGGESTION = {"d": "Claude is suggesting your next message. USE IT puts it "
-                    "in the prompt box, so you can read it here before sending.",
-              "dn": -1}                  # -1 words tells the pad what this is
-blank_hint_reads = 0
-
-
 def read_draft():
     """What is typed or dictated in Claude's prompt box, for the pad to show.
 
     Returns None when Claude is not in front with its prompt box in use, or
     the box is empty; otherwise {"d": the start of the text, "dn": words}.
     """
-    global blank_hint_reads
     found = claude_window.prompt()
-    if found and not found[0] and not found[1]:
-        # An empty box with no grey hint: seen when the app is offering a
-        # suggested next message (its words are not readable from outside).
-        # Two reads in a row, so a hint that is only changing does not count.
-        blank_hint_reads += 1
-        return dict(SUGGESTION) if blank_hint_reads >= 2 else None
-    blank_hint_reads = 0
     if not found or not found[0]:
         return None
     words = found[0].split()
@@ -935,13 +886,6 @@ def handle_line(line, current, view, send, queue):
         log("CLEAR on the pad -> empty the prompt box")
         claude_window.press_key(claude_window.A_KEY, claude_window.COMMAND)
         claude_window.press_key(claude_window.DELETE_KEY)
-    elif line == "G":                    # USE IT on the pad: take the suggestion
-        found = claude_window.prompt()
-        if found and not found[0] and not found[1]:
-            log("USE IT on the pad -> Tab, to take the suggested message")
-            claude_window.press_key(claude_window.TAB_KEY)
-        else:
-            log("pad asked for the suggestion but none is on offer")
     elif line in ("X", "C"):             # the box emptied or lost focus meanwhile
         log("pad asked to", "send" if line == "X" else "clear", "but the prompt box is not in use")
     elif line in ("J", "T"):             # jump key, or a tap on the preview
@@ -987,8 +931,6 @@ def run(mode="usb"):
         "- link:", mode)
     fn_key.set(False)                        # start from a known released state
     pad_page = 0
-    log_hints = "--log-hints" in sys.argv
-    last_notes = None
 
     def send(message):
         link.send(json.dumps(message, separators=(",", ":")).encode())
@@ -1020,11 +962,6 @@ def run(mode="usb"):
         view, current, queue = build_view(load_sessions(), now, pad_page)
         message = {"v": view, "p": pending_request(now)}
         draft = read_draft()
-        if log_hints and not draft:
-            notes = claude_window.empty_box_notes()
-            if notes and notes != last_notes:
-                last_notes = notes
-                log("empty prompt box:", notes)
         if draft:
             message.update(draft)
         payload = json.dumps(message, separators=(",", ":"))
