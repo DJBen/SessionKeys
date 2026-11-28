@@ -1056,6 +1056,9 @@ while True:
             pixels[JUMP_PIXEL] = (0, 150, 190)      # this key will send the draft
         elif attention:
             pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
+        elif scene == "ask":
+            # Finished, but with answers to choose from: it is waiting for you.
+            pixels[JUMP_PIXEL] = scaled(AMBER, light_level("solid", now))
         else:
             pixels[JUMP_PIXEL] = scaled(status_colour, light_level(status_effect, now))
     if slow_pass:
