@@ -67,7 +67,7 @@ HOST_TIMEOUT = 6.0
 STATUS = {
     "running":     ("RUNNING",   0x0030FF, "pulse"),
     "needs_input": ("NEEDS YOU", 0xFFA000, "blink"),
-    "stuck":       ("STUCK",     0xFF2020, "solid"),
+    "stuck":       ("STUCK",     0xFFA000, "solid"),
     "completed":   ("DONE",      0x00FF00, "solid"),
     "stopped":     ("STOPPED",   0x808080, "dim"),
 }
