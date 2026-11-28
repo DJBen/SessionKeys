@@ -1,0 +1,539 @@
+# SessionKeys - a live preview of the Claude session you are in.
+#
+#   Screen       title, status, what Claude is doing, task-list progress
+#   Touchscreen  APPROVE / DENY when a permission request arrives;
+#                otherwise a tap anywhere opens the session on the Mac
+#   Talk key     held down = the Mac helper holds Fn (push-to-talk dictation)
+#   Jump key     opens the Claude app on the session that needs you
+#
+# The Mac helper (host/sessionkeys.py) sends one line of JSON per update:
+#   {"v": {"t","st","age","dir","act","plan":[done,total,step],"oth","attn"},
+#    "p": {"id","tool","text","opts":[...]} or null}
+#   {"fx": "done" | "needs"}      flash the key lights
+#   {"cmd": "esc"}                press Escape on the Mac (used by STOP)
+# The pad answers with lines: "J", "T", "S", "A <id>", "D <id>", "O <id> <n>",
+# "PTT1", "PTT0".
+#
+# Libraries in /lib: adafruit_hx8357, adafruit_display_text, neopixel,
+#                    adafruit_tsc2007, adafruit_hid
+
+import json
+import math
+import time
+
+import adafruit_tsc2007
+import board
+import digitalio
+import displayio
+import neopixel
+import terminalio
+import usb_cdc
+from adafruit_display_text import label
+from adafruit_hx8357 import HX8357
+from fourwire import FourWire
+
+# ---- Wiring and layout ---------------------------------------------------
+TALK_PIN, TALK_PIXEL = board.D12, 1     # push-to-talk key and its light
+JUMP_PIN, JUMP_PIXEL = board.D11, 0     # jump key and its light
+PIXEL_PIN = board.A0
+
+# Touch calibration measured on this screen (raw reading -> screen pixel).
+def touch_to_screen(raw_x, raw_y):
+    return int((raw_y - 79) / 8.025), int((3891 - raw_x) / 11.39)
+
+# The talk key normally works through the Mac helper, which presses Fn.
+# Set this True to make the pad itself hold F18 as a USB keyboard instead
+# (do not use both: a second key cancels Fn-based dictation).
+TALK_SENDS_F18 = False
+
+HOST_TIMEOUT = 6.0
+STATUS = {
+    "running":     ("RUNNING",   0x0030FF, "pulse"),
+    "needs_input": ("NEEDS YOU", 0xFFA000, "blink"),
+    "stuck":       ("STUCK",     0xFF2020, "solid"),
+    "completed":   ("DONE",      0x00FF00, "solid"),
+    "stopped":     ("STOPPED",   0x808080, "dim"),
+}
+AMBER = 0xFFA000
+FONT = terminalio.FONT
+
+
+def wrap(text, width, max_lines):
+    """Break text at spaces into at most max_lines, ending with ... if cut."""
+    words = text.split()
+    lines, current, used = [], "", 0
+    for word in words:
+        while len(word) > width:           # a single very long word
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:width])
+            word = word[width:]
+        candidate = (current + " " + word).strip()
+        if len(candidate) <= width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+        used += 1
+        if len(lines) >= max_lines:
+            break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    lines = lines[:max_lines]
+    if lines and len(" ".join(lines)) < len(" ".join(words)):
+        lines[-1] = lines[-1][:width - 3].rstrip() + "..."
+    return "\n".join(lines)
+
+
+def text(scale, colour, x, y, anchor=(0, 0)):
+    return label.Label(FONT, text="", scale=scale, color=colour, line_spacing=1.0,
+                       anchor_point=anchor, anchored_position=(x, y))
+
+
+def block(width, height, colour, x, y):
+    palette = displayio.Palette(1)
+    palette[0] = colour
+    grid = displayio.TileGrid(displayio.Bitmap(width, height, 1),
+                              pixel_shader=palette, x=x, y=y)
+    return grid, palette
+
+
+# ---- Screen --------------------------------------------------------------
+displayio.release_displays()
+# 32 MHz is the fastest this board can clock the screen. 24 MHz is the
+# library's normal speed and is confirmed to work here. If the screen goes
+# white or shows garbage, drop back to 24_000_000.
+bus = FourWire(board.SPI(), command=board.D10, chip_select=board.D9, baudrate=32_000_000)
+display = HX8357(bus, width=480, height=320)
+display.auto_refresh = False
+root = displayio.Group()
+display.root_group = root
+
+
+# Preview of the current session.
+preview = displayio.Group()
+root.append(preview)
+bar, bar_palette = block(12, 308, 0x202020, 8, 6)
+title = text(3, 0xFFFFFF, 28, 2)
+status_line = text(2, 0x909090, 28, 90)
+status_line.text = "Waiting for Mac"
+activity = text(2, 0xC0C0C0, 28, 122)
+progress_bitmap = displayio.Bitmap(430, 10, 2)
+progress_palette = displayio.Palette(2)
+progress_palette[0] = 0x303030
+progress_palette[1] = 0x00FF00
+progress = displayio.TileGrid(progress_bitmap, pixel_shader=progress_palette, x=28, y=244)
+step_line = text(2, 0xFFFFFF, 28, 258)
+others = text(2, 0x909090, 28, 288)
+STOP_BOX = (384, 280, 88, 36)
+stop_button, _ = block(STOP_BOX[2], STOP_BOX[3], 0xB00000, STOP_BOX[0], STOP_BOX[1])
+stop_label = text(2, 0xFFFFFF, STOP_BOX[0] + 44, STOP_BOX[1] + 18, anchor=(0.5, 0.5))
+stop_label.text = "STOP"
+for item in (bar, title, status_line, activity, progress, step_line, others,
+             stop_button, stop_label):
+    preview.append(item)
+progress.hidden = True
+stop_button.hidden = stop_label.hidden = True
+
+# Permission request, drawn over the preview when one is pending.
+ask = displayio.Group()
+ask.hidden = True
+root.append(ask)
+ask_back, _ = block(480, 320, 0x000000, 0, 0)
+ask_head = text(2, AMBER, 12, 4)
+ask_head.text = "PERMISSION REQUEST"
+ask_tool = text(3, 0xFFFFFF, 12, 30)
+ask_text = text(2, 0xE0E0E0, 12, 76)
+DENY_BOX = (12, 234, 220, 78)        # x, y, width, height
+ALLOW_BOX = (248, 234, 220, 78)
+deny_button, deny_palette = block(DENY_BOX[2], DENY_BOX[3], 0xB00000, DENY_BOX[0], DENY_BOX[1])
+allow_button, allow_palette = block(ALLOW_BOX[2], ALLOW_BOX[3], 0x008000, ALLOW_BOX[0], ALLOW_BOX[1])
+deny_label = text(3, 0xFFFFFF, DENY_BOX[0] + 110, DENY_BOX[1] + 39, anchor=(0.5, 0.5))
+deny_label.text = "DENY"
+allow_label = text(3, 0xFFFFFF, ALLOW_BOX[0] + 110, ALLOW_BOX[1] + 39, anchor=(0.5, 0.5))
+allow_label.text = "APPROVE"
+for item in (ask_back, ask_head, ask_tool, ask_text, deny_button, allow_button,
+             deny_label, allow_label):
+    ask.append(item)
+
+# Up to four answer buttons, used when Claude asks a multiple-choice question.
+OPTION_BOXES = ((8, 172, 228, 66), (244, 172, 228, 66),
+                (8, 246, 228, 66), (244, 246, 228, 66))
+option_buttons = []
+for box in OPTION_BOXES:
+    button, _ = block(box[2], box[3], 0x003890, box[0], box[1])
+    caption = text(2, 0xFFFFFF, box[0] + box[2] // 2, box[1] + box[3] // 2,
+                   anchor=(0.5, 0.5))
+    button.hidden = caption.hidden = True
+    ask.append(button)
+    ask.append(caption)
+    option_buttons.append((button, caption))
+
+display.refresh()
+
+shown_view = "unset"
+shown_request = "unset"
+request_id = None        # the pending request, while it can still be answered
+option_count = 0         # how many answer buttons the pending request has
+status_colour = 0x202020
+status_effect = "off"
+live_phase = ""          # what Claude is doing, while a turn is running
+live_age = ""
+live_frame = -1
+SPINNER = "|/-\\"
+attention = False
+
+
+def show_view(view):
+    global shown_view, status_colour, status_effect, attention, live_phase, live_age
+    if view == shown_view:
+        return False
+    shown_view = view
+    running = bool(view) and view.get("st") in ("running", "stuck")
+    stop_button.hidden = stop_label.hidden = not running
+    if not view:
+        title.text = "No session"
+        status_line.text = activity.text = step_line.text = others.text = ""
+        progress.hidden = True
+        status_colour, status_effect, attention = 0x202020, "off", False
+        live_phase = ""
+        bar_palette[0] = status_colour
+        return True
+    words, status_colour, status_effect = STATUS.get(view.get("st"), ("?", 0x808080, "dim"))
+    attention = bool(view.get("attn"))
+    bar_palette[0] = status_colour
+    title.text = wrap(view.get("t", ""), 24, 2)
+    # While running, the status line is animated in the main loop.
+    live_phase = view.get("ph", "") if view.get("st") == "running" else ""
+    live_age = view.get("age", "")
+    if not live_phase:
+        status_line.text = ("%s  %s" % (words, live_age)).strip()[:37]
+    status_line.color = status_colour
+    plan = view.get("plan")
+    activity.text = wrap(view.get("act", ""), 37, 4)
+    if plan and plan[1]:
+        done, total, step = plan
+        filled = min(430, 430 * done // total)
+        for x in range(430):
+            value = 1 if x < filled else 0
+            if progress_bitmap[x, 0] != value:
+                for y in range(10):
+                    progress_bitmap[x, y] = value
+        progress.hidden = False
+        step_line.text = ("%d/%d %s" % (done, total, step))[:37]
+    else:
+        progress.hidden = True
+        step_line.text = ""
+    others.text = view.get("oth", "")[:28]
+    others.color = AMBER if attention else 0x909090
+    return True
+
+
+def show_request(request):
+    global shown_request, request_id, option_count
+    if request == shown_request:
+        return False
+    shown_request = request
+    if not request:
+        ask.hidden = True
+        request_id = None
+        return True
+    request_id = request.get("id")
+    options = (request.get("opts") or [])[:len(OPTION_BOXES)]
+    option_count = len(options)
+    asking = option_count > 0
+    ask_head.text = "CLAUDE ASKS" if asking else "PERMISSION REQUEST"
+    ask_head.color = AMBER
+    ask_tool.text = "" if asking else request.get("tool", "")[:24]
+    ask_text.anchored_position = (12, 30 if asking else 76)
+    ask_text.text = wrap(request.get("text", ""), 38, 5)
+    deny_palette[0] = 0xB00000
+    allow_palette[0] = 0x008000
+    for item in (deny_button, allow_button, deny_label, allow_label):
+        item.hidden = asking
+    for index, (button, caption) in enumerate(option_buttons):
+        visible = index < option_count
+        button.hidden = caption.hidden = not visible
+        if visible:
+            caption.text = wrap(options[index], 18, 2)
+    ask.hidden = False
+    return True
+
+
+# ---- Lights, keys, keyboard, touch ---------------------------------------
+pixels = neopixel.NeoPixel(PIXEL_PIN, 2, brightness=0.35, auto_write=False)
+
+
+class Key:
+    """A key switch with debouncing.
+
+    Mechanical switches chatter for a few milliseconds when they move, and a
+    held key can flicker open for an instant. A press counts once it has been
+    steady for PRESS_TIME; a release must stay steady for the longer
+    RELEASE_TIME, so a held key is never reported as let go by a flicker.
+    """
+
+    PRESS_TIME = 0.02
+    RELEASE_TIME = 0.06
+
+    def __init__(self, pin):
+        self.io = digitalio.DigitalInOut(pin)
+        self.io.switch_to_input(pull=digitalio.Pull.UP)
+        self.down = False
+        self.changed_at = None
+
+    def update(self, now):
+        """Return True on press, False on release, None if nothing changed."""
+        raw = not self.io.value
+        if raw == self.down:
+            self.changed_at = None
+            return None
+        if self.changed_at is None:
+            self.changed_at = now
+        needed = self.PRESS_TIME if raw else self.RELEASE_TIME
+        if now - self.changed_at < needed:
+            return None
+        self.down = raw
+        self.changed_at = None
+        return raw
+
+
+talk_key = Key(TALK_PIN)
+jump_key = Key(JUMP_PIN)
+talk_down = False
+jump_flash_until = 0.0
+
+try:
+    import usb_hid
+    from adafruit_hid.keyboard import Keyboard
+    from adafruit_hid.keycode import Keycode
+    keyboard = Keyboard(usb_hid.devices)
+    TALK_KEYCODE = Keycode.F18
+except Exception as error:  # keyboard mode not enabled in boot.py
+    print("no keyboard:", error)
+    keyboard = None
+
+try:
+    touch = adafruit_tsc2007.TSC2007(board.I2C())
+except Exception as error:
+    print("no touch:", error)
+    touch = None
+touch_samples = []
+touch_idle = 0
+
+
+def scaled(colour, level):
+    return (int(((colour >> 16) & 0xFF) * level),
+            int(((colour >> 8) & 0xFF) * level),
+            int((colour & 0xFF) * level))
+
+
+def light_level(effect, now):
+    if effect == "pulse":
+        return 0.35 + 0.65 * (0.5 + 0.5 * math.sin(now * 2.2))
+    if effect == "blink":
+        return 1.0 if int(now * 2.5) % 2 == 0 else 0.08
+    if effect == "solid":
+        return 0.8
+    if effect == "dim":
+        return 0.15
+    return 0.0
+
+
+def inside(box, x, y):
+    return box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3]
+
+
+def read_tap():
+    """Return (x, y) once when a press ends, else None."""
+    global touch_samples, touch_idle
+    if not touch:
+        return None
+    pressed = False
+    try:
+        if touch.touched:
+            point = touch.touch
+            if point["pressure"] > 100:
+                touch_samples.append((point["x"], point["y"]))
+                pressed = True
+    except OSError:
+        return None
+    if pressed:
+        touch_idle = 0
+        return None
+    touch_idle += 1
+    if touch_idle < 3 or not touch_samples:
+        return None
+    samples = touch_samples[len(touch_samples) // 3:] or touch_samples
+    touch_samples = []
+    if len(samples) < 2:
+        return None
+    raw_x = sum(s[0] for s in samples) // len(samples)
+    raw_y = sum(s[1] for s in samples) // len(samples)
+    return touch_to_screen(raw_x, raw_y)
+
+
+# ---- Link to the Mac ------------------------------------------------------
+serial = usb_cdc.data
+if serial:
+    serial.timeout = 0
+buffer = b""
+last_message = -HOST_TIMEOUT
+connected = False
+
+
+def send(line):
+    if serial:
+        serial.write(line.encode() + b"\n")
+
+
+def read_messages():
+    """Every complete message from the Mac that has arrived, oldest first."""
+    global buffer
+    if not serial or not serial.in_waiting:
+        return ()
+    buffer += serial.read(serial.in_waiting)
+    if len(buffer) > 8192:
+        buffer = buffer[-4096:]
+    messages = []
+    while b"\n" in buffer:
+        line, buffer = buffer.split(b"\n", 1)
+        try:
+            messages.append(json.loads(line))
+        except ValueError:
+            pass
+    return messages
+
+
+flash_colour = 0
+flash_until = 0.0
+last_heartbeat = 0.0
+
+
+if not serial:
+    status_line.text = "No data channel"
+    display.refresh()
+
+while True:
+    now = time.monotonic()
+    dirty = False
+
+    for message in read_messages():
+        last_message = now
+        if "fx" in message:
+            flash_colour = AMBER if message["fx"] == "needs" else 0x00FF00
+            flash_until = now + 1.8
+        if message.get("cmd") == "esc" and keyboard:
+            try:
+                keyboard.send(Keycode.ESCAPE)
+            except OSError:
+                pass
+        if "v" in message:
+            dirty |= show_view(message.get("v"))
+            dirty |= show_request(message.get("p"))
+
+    online = now - last_message < HOST_TIMEOUT
+    if online != connected:
+        connected = online
+        if not online:
+            # No header any more: say so in the status line, and force a full
+            # redraw when the Mac comes back.
+            status_line.text = "Waiting for Mac"
+            status_line.color = 0x909090
+            bar_palette[0] = 0x202020
+            shown_view = "unset"
+            live_phase = ""
+        if not online:
+            dirty |= show_request(None)
+        dirty = True
+
+    # Push-to-talk: tell the Mac the key went down or up.
+    down = talk_key.update(now)
+    if down is not None:
+        talk_down = down
+        if keyboard and TALK_SENDS_F18:
+            try:
+                if down:
+                    keyboard.press(TALK_KEYCODE)
+                else:
+                    keyboard.release(TALK_KEYCODE)
+            except OSError:
+                pass
+        send("PTT1" if down else "PTT0")
+
+    if jump_key.update(now):
+        jump_flash_until = now + 0.25
+        send("J")
+
+    tap = read_tap()
+    if tap:
+        x, y = tap
+        print("tap", x, y)
+        if not ask.hidden and option_count:
+            for index in range(option_count):
+                if request_id and inside(OPTION_BOXES[index], x, y):
+                    send("O %s %d" % (request_id, index))
+                    ask_head.text, ask_head.color = "ANSWER SENT", 0x00FF00
+                    for other, (button, caption) in enumerate(option_buttons):
+                        if other != index:
+                            button.hidden = caption.hidden = True
+                    request_id = None
+                    dirty = True
+                    break
+        elif not ask.hidden:
+            if request_id and inside(ALLOW_BOX, x, y):
+                send("A " + request_id)
+                ask_head.text, ask_head.color = "APPROVED", 0x00FF00
+                deny_palette[0] = 0x202020
+                request_id = None
+                dirty = True
+            elif request_id and inside(DENY_BOX, x, y):
+                send("D " + request_id)
+                ask_head.text, ask_head.color = "DENIED", 0xFF2020
+                allow_palette[0] = 0x202020
+                request_id = None
+                dirty = True
+        elif not stop_button.hidden and inside(STOP_BOX, x, y):
+            send("S")
+        else:
+            send("T")       # a tap only opens the session; it never submits
+
+    # Lights.
+    if now < flash_until and not talk_down:
+        level = 1.0 if int((flash_until - now) * 5) % 2 == 0 else 0.05
+        pixels[TALK_PIXEL] = pixels[JUMP_PIXEL] = scaled(flash_colour, level)
+    elif talk_down:
+        pixels[TALK_PIXEL] = (255, 0, 0)
+    else:
+        pixels[TALK_PIXEL] = (12, 12, 12) if connected else (0, 0, 0)
+    if now < flash_until and not talk_down:
+        pass
+    elif now < jump_flash_until:
+        pixels[JUMP_PIXEL] = (255, 255, 255)
+    elif not connected:
+        pixels[JUMP_PIXEL] = (0, 0, 0)
+    elif not ask.hidden or attention:
+        pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
+    else:
+        pixels[JUMP_PIXEL] = scaled(status_colour, light_level(status_effect, now))
+    pixels.show()
+
+    # Animate the status line while a turn is running: a spinner and dots.
+    if live_phase and connected and ask.hidden:
+        frame = int(now * 4)
+        if frame != live_frame:
+            live_frame = frame
+            dots = "." * (frame // 2 % 4)
+            status_line.text = ("%s %s%-3s  %s" % (
+                SPINNER[frame % 4], live_phase, dots, live_age))[:37]
+            dirty = True
+
+    if dirty:
+        display.refresh()
+
+    # A heartbeat lets the Mac helper notice a dead link and reconnect.
+    if now - last_heartbeat > 2:
+        last_heartbeat = now
+        send("H")
+    time.sleep(0.005)

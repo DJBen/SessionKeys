@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""SessionKeys Mac helper.
+
+Watches the Claude desktop app's Code sessions, sends the top few to the
+SessionKeys pad over USB, and opens a session when its key is pressed.
+
+    python3 host/sessionkeys.py           run until stopped with Ctrl-C
+    python3 host/sessionkeys.py --once    print what would be sent, then exit
+
+Uses only the Python standard library.
+"""
+
+import glob
+import json
+import os
+import select
+import subprocess
+import sys
+import termios
+import time
+from datetime import datetime
+
+KEYS = 2                      # how many keys (and screen rows) the pad has
+STUCK_AFTER = 5 * 60          # running with no activity this long counts as stuck
+FORGET_AFTER = 6 * 3600       # an unfinished turn this old is treated as stopped
+TAIL_BYTES = 400_000          # how much of a transcript's end to read
+
+HOME = os.path.expanduser("~")
+SESSION_GLOB = os.path.join(
+    HOME, "Library/Application Support/Claude/claude-code-sessions/*/*/local_*.json")
+TRANSCRIPT_GLOB = os.path.join(HOME, ".claude/projects/*/{}.jsonl")
+ASKING_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+
+
+# ---------------------------------------------------------------- sessions
+
+def load_sessions():
+    """Every unarchived desktop Code session, most recently used first.
+
+    "Used" means either the session did something or you opened it, so
+    switching to a session in the app brings it onto the pad.
+    """
+    sessions = []
+    for path in glob.glob(SESSION_GLOB):
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if data.get("isArchived") or not data.get("sessionId"):
+            continue
+        sessions.append(data)
+    sessions.sort(key=recency, reverse=True)
+    return sessions
+
+
+def recency(session):
+    return max(session.get("lastActivityAt") or 0, session.get("lastFocusedAt") or 0)
+
+
+def transcript_path(session):
+    cli_id = session.get("cliSessionId")
+    if not cli_id:
+        return None
+    matches = glob.glob(TRANSCRIPT_GLOB.format(cli_id))
+    return max(matches, key=os.path.getmtime) if matches else None
+
+
+def parse_time(stamp):
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def last_turn_entry(path):
+    """The last entry in a transcript that says something about the turn."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - TAIL_BYTES))
+            lines = fh.read().decode("utf-8", "replace").split("\n")
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("isSidechain"):
+            continue
+        kind = entry.get("type")
+        if kind in ("user", "assistant"):
+            return entry
+        if kind == "system" and entry.get("subtype") == "stop_hook_summary":
+            return entry
+    return None
+
+
+def session_status(session, now):
+    """Return (status, seconds since that status began or last activity)."""
+    path = transcript_path(session)
+    activity = (session.get("lastActivityAt") or 0) / 1000
+    if not path:
+        return "stopped", now - activity
+    activity = max(activity, os.path.getmtime(path))
+    entry = last_turn_entry(path)
+    if entry is None:
+        return "stopped", now - activity
+    stamp = parse_time(entry.get("timestamp")) or activity
+    idle = now - activity
+    kind = entry.get("type")
+    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else []
+
+    if kind == "system":
+        return "completed", now - stamp
+
+    if kind == "assistant":
+        tools = [b.get("name") for b in blocks
+                 if isinstance(b, dict) and b.get("type") == "tool_use"]
+        if any(name in ASKING_TOOLS for name in tools):
+            return "needs_input", now - stamp
+        if not tools and message.get("stop_reason") in ("end_turn", "stop_sequence"):
+            return "completed", now - stamp
+    else:
+        text = content if isinstance(content, str) else " ".join(
+            b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "[Request interrupted" in text:
+            return "stopped", now - stamp
+
+    # A turn is in progress.
+    if idle > FORGET_AFTER:
+        return "stopped", idle
+    if idle > STUCK_AFTER:
+        return "stuck", idle
+    turn_start = (session.get("latestUserFrameAt") or 0) / 1000
+    return "running", now - turn_start if turn_start else idle
+
+
+def ascii_only(text):
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in text or "")
+    return " ".join(cleaned.split())
+
+
+def short_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "<1m"   # no seconds, so the screen is not redrawn every second
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
+
+
+class Slots:
+    """Keeps each session on the same key for as long as it stays in the top few."""
+
+    def __init__(self, count):
+        self.ids = [None] * count
+
+    def assign(self, sessions):
+        top = [s["sessionId"] for s in sessions[:len(self.ids)]]
+        self.ids = [sid if sid in top else None for sid in self.ids]
+        for sid in top:
+            if sid not in self.ids and None in self.ids:
+                self.ids[self.ids.index(None)] = sid
+        by_id = {s["sessionId"]: s for s in sessions}
+        return [by_id.get(sid) for sid in self.ids]
+
+
+def build_rows(slots, now):
+    rows = []
+    for session in slots:
+        if session is None:
+            rows.append(None)
+            continue
+        status, age = session_status(session, now)
+        rows.append({
+            "t": ascii_only(session.get("title")) or "Untitled session",
+            "st": status,
+            "age": short_age(age),
+            "dir": ascii_only(os.path.basename(session.get("cwd") or "")),
+        })
+    return rows
+
+
+# ------------------------------------------------------------------ serial
+
+def find_data_port():
+    """The pad shows up as two serial ports; the data channel is the second."""
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    return ports[-1] if len(ports) >= 2 else None
+
+
+def open_port(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = attrs[1] = attrs[3] = 0
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    return fd
+
+
+def open_session(session_id):
+    url = "claude://code/continue?session=%s" % session_id
+    subprocess.run(["open", url], check=False)
+
+
+def log(*parts):
+    print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+
+def run():
+    slots = Slots(KEYS)
+    fd = None
+    pending = b""
+    last_sent = None
+    last_send_time = 0.0
+    while True:
+        if fd is None:
+            port = find_data_port()
+            if port is None:
+                log("pad not found, retrying")
+                time.sleep(2)
+                continue
+            try:
+                fd = open_port(port)
+            except OSError as error:
+                log("cannot open", port, error)
+                time.sleep(2)
+                continue
+            log("connected on", port)
+            last_sent = None
+
+        now = time.time()
+        current = slots.assign(load_sessions())
+        payload = json.dumps({"s": build_rows(current, now)}, separators=(",", ":"))
+        try:
+            if payload != last_sent or now - last_send_time > 2:
+                os.write(fd, payload.encode() + b"\n")
+                if payload != last_sent:
+                    log("sent", payload)
+                last_sent, last_send_time = payload, now
+
+            if select.select([fd], [], [], 1.0)[0]:
+                pending += os.read(fd, 256)
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    line = line.strip().decode("ascii", "replace")
+                    if len(line) == 2 and line[0] == "K" and line[1].isdigit():
+                        index = int(line[1])
+                        session = current[index] if index < len(current) else None
+                        if session:
+                            log("key", index + 1, "->", session.get("title"))
+                            open_session(session["sessionId"])
+                        else:
+                            log("key", index + 1, "has no session")
+        except OSError as error:
+            log("pad disconnected:", error)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    if "--once" in sys.argv:
+        chosen = Slots(KEYS).assign(load_sessions())
+        print(json.dumps({"s": build_rows(chosen, time.time())}, indent=2))
+    else:
+        try:
+            run()
+        except KeyboardInterrupt:
+            pass

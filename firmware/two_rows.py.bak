@@ -1,0 +1,223 @@
+# SessionKeys - shows the top Claude sessions and their status.
+#
+# The Mac helper (host/sessionkeys.py) sends one line of JSON per update:
+#     {"s": [{"t": title, "st": status, "age": "2m", "dir": folder}, null]}
+# One entry per key, top row first. Pressing a key sends "K0" or "K1" back.
+#
+# Libraries needed in /lib: adafruit_hx8357, adafruit_display_text, neopixel
+
+import json
+import math
+import time
+
+import board
+import digitalio
+import displayio
+import neopixel
+import terminalio
+import usb_cdc
+from adafruit_display_text import label
+from adafruit_hx8357 import HX8357
+from fourwire import FourWire
+
+# ---- Wiring ------------------------------------------------------------
+# Listed in screen order: the first entry is the top row.
+KEY_PINS = (board.D12, board.D11)
+PIXEL_ORDER = (1, 0)   # which light in the chain belongs to each row
+PIXEL_PIN = board.A0
+# -------------------------------------------------------------------------
+
+ROWS = len(KEY_PINS)
+HOST_TIMEOUT = 6.0     # seconds without a message before showing "waiting"
+TITLE_CHARS = 24       # characters per title line at scale 3
+
+# status: (words on screen, colour, light effect)
+STATUS = {
+    "running":     ("RUNNING",     0x0030FF, "pulse"),
+    "needs_input": ("NEEDS YOU",   0xFFA000, "blink"),
+    "stuck":       ("STUCK",       0xFF2020, "solid"),
+    "completed":   ("DONE",        0x00FF00, "solid"),
+    "stopped":     ("STOPPED",     0x808080, "dim"),
+}
+EMPTY = ("", 0x202020, "off")
+
+# ---- Screen --------------------------------------------------------------
+displayio.release_displays()
+bus = FourWire(board.SPI(), command=board.D10, chip_select=board.D9, baudrate=4_000_000)
+display = HX8357(bus, width=480, height=320)
+display.auto_refresh = False
+
+root = displayio.Group()
+display.root_group = root
+
+header = label.Label(terminalio.FONT, text="SessionKeys", scale=2, color=0x909090,
+                     anchor_point=(0, 0), anchored_position=(12, 6))
+link = label.Label(terminalio.FONT, text="waiting for Mac", scale=2, color=0x909090,
+                   anchor_point=(1, 0), anchored_position=(468, 6))
+root.append(header)
+root.append(link)
+
+
+class Row:
+    def __init__(self, index):
+        top = 44 + index * 138
+        self.bar_palette = displayio.Palette(1)
+        self.bar_palette[0] = EMPTY[1]
+        bar = displayio.TileGrid(displayio.Bitmap(12, 124, 1),
+                                 pixel_shader=self.bar_palette, x=10, y=top)
+        self.title = label.Label(terminalio.FONT, text="", scale=3, color=0xFFFFFF,
+                                 line_spacing=1.0, anchor_point=(0, 0),
+                                 anchored_position=(34, top - 2))
+        self.detail = label.Label(terminalio.FONT, text="", scale=2, color=0x909090,
+                                  anchor_point=(0, 0), anchored_position=(34, top + 92))
+        for item in (bar, self.title, self.detail):
+            root.append(item)
+        self.shown = "unset"
+        self.effect = "off"
+        self.colour = 0
+
+    def show(self, data):
+        if data == self.shown:
+            return False
+        self.shown = data
+        if not data:
+            words, colour, effect = EMPTY
+            self.title.text = "No session" if data is None else ""
+            self.title.color = 0x505050
+            self.detail.text = ""
+        else:
+            words, colour, effect = STATUS.get(data.get("st"), ("?", 0x808080, "dim"))
+            self.title.text = wrap(data.get("t", ""))
+            self.title.color = 0xFFFFFF
+            parts = [words, data.get("age", ""), data.get("dir", "")]
+            self.detail.text = "  ".join(p for p in parts if p)[:36]
+            self.detail.color = colour
+        self.bar_palette[0] = colour
+        self.colour, self.effect = colour, effect
+        return True
+
+
+def wrap(text):
+    """Fit a title on two lines, breaking at spaces, with ... if cut short."""
+    lines, current = [], ""
+    for word in text.split():
+        candidate = (current + " " + word).strip()
+        if len(candidate) <= TITLE_CHARS:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        current = word[:TITLE_CHARS]
+        if len(lines) == 2:
+            break
+    if current and len(lines) < 2:
+        lines.append(current)
+    joined = " ".join(lines)
+    if len(joined) < len(" ".join(text.split())) and lines:
+        lines[-1] = lines[-1][:TITLE_CHARS - 3].rstrip() + "..."
+    return "\n".join(lines[:2])
+
+
+rows = [Row(i) for i in range(ROWS)]
+display.refresh()
+
+# ---- Key lights and switches --------------------------------------------
+pixels = neopixel.NeoPixel(PIXEL_PIN, ROWS, brightness=0.35, auto_write=False)
+
+keys = []
+for pin in KEY_PINS:
+    key = digitalio.DigitalInOut(pin)
+    key.switch_to_input(pull=digitalio.Pull.UP)
+    keys.append(key)
+was_down = [False] * ROWS
+flash_until = [0.0] * ROWS
+
+
+def scaled(colour, level):
+    return (int(((colour >> 16) & 0xFF) * level),
+            int(((colour >> 8) & 0xFF) * level),
+            int((colour & 0xFF) * level))
+
+
+def light_level(effect, now):
+    if effect == "pulse":
+        return 0.35 + 0.65 * (0.5 + 0.5 * math.sin(now * 2.2))
+    if effect == "blink":
+        return 1.0 if int(now * 2.5) % 2 == 0 else 0.08
+    if effect == "solid":
+        return 0.8
+    if effect == "dim":
+        return 0.15
+    return 0.0
+
+
+# ---- Link to the Mac ------------------------------------------------------
+serial = usb_cdc.data
+if serial:
+    serial.timeout = 0
+buffer = b""
+last_message = -HOST_TIMEOUT
+connected = False
+
+
+def read_messages():
+    """Return the newest complete message from the Mac, if any arrived."""
+    global buffer
+    if not serial or not serial.in_waiting:
+        return None
+    buffer += serial.read(serial.in_waiting)
+    if len(buffer) > 4096:
+        buffer = buffer[-2048:]
+    newest = None
+    while b"\n" in buffer:
+        line, buffer = buffer.split(b"\n", 1)
+        try:
+            newest = json.loads(line)
+        except ValueError:
+            pass
+    return newest
+
+
+if not serial:
+    link.text = "no data channel"
+    display.refresh()
+
+while True:
+    now = time.monotonic()
+    dirty = False
+
+    message = read_messages()
+    if message is not None:
+        last_message = now
+        sessions = message.get("s", [])
+        for i, row in enumerate(rows):
+            dirty |= row.show(sessions[i] if i < len(sessions) else None)
+
+    online = now - last_message < HOST_TIMEOUT
+    if online != connected:
+        connected = online
+        link.text = "connected" if online else "waiting for Mac"
+        link.color = 0x00FF00 if online else 0x909090
+        dirty = True
+
+    for i, key in enumerate(keys):
+        down = not key.value
+        if down and not was_down[i]:
+            flash_until[i] = now + 0.25
+            if serial:
+                serial.write(b"K%d\n" % i)
+            print("key", i + 1, "pressed")
+        was_down[i] = down
+
+    for i, row in enumerate(rows):
+        if now < flash_until[i]:
+            pixels[PIXEL_ORDER[i]] = (255, 255, 255)
+        elif not connected:
+            pixels[PIXEL_ORDER[i]] = (0, 0, 0)
+        else:
+            pixels[PIXEL_ORDER[i]] = scaled(row.colour, light_level(row.effect, now))
+    pixels.show()
+
+    if dirty:
+        display.refresh()
+    time.sleep(0.02)
