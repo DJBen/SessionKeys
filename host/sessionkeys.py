@@ -8,7 +8,14 @@ and opens the Claude app when the jump key is pressed.
     python3 host/sessionkeys.py           run until stopped with Ctrl-C
     python3 host/sessionkeys.py --once    print what would be sent, then exit
 
-Uses only the Python standard library.
+The pad is reached over USB unless you ask for Bluetooth (docs/bluetooth.md):
+
+    python3 host/sessionkeys.py --ble-key   make the shared key, show how to install it
+    python3 host/sessionkeys.py --ble       Bluetooth only
+    python3 host/sessionkeys.py --auto      USB when plugged in, otherwise Bluetooth
+
+Uses only the Python standard library. Bluetooth additionally needs the
+'bleak' library, which only the separate host/ble_bridge.py process loads.
 """
 
 import ctypes
@@ -17,12 +24,13 @@ import glob
 import json
 import os
 import re
-import select
 import subprocess
 import sys
-import termios
 import time
 from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import transport as transports  # noqa: E402  (host/transport.py)
 
 STUCK_AFTER = 5 * 60          # running with no activity this long counts as stuck
 FORGET_AFTER = 6 * 3600       # an unfinished turn this old is treated as stopped
@@ -461,22 +469,7 @@ def touch_alive():
         fh.write(str(time.time()))
 
 
-# ------------------------------------------------------------------ serial
-
-def find_data_port():
-    """The pad shows up as two serial ports; the data channel is the second."""
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
-    return ports[-1] if len(ports) >= 2 else None
-
-
-def open_port(path):
-    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    attrs = termios.tcgetattr(fd)
-    attrs[0] = attrs[1] = attrs[3] = 0
-    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
-    termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    return fd
-
+# ------------------------------------------------------------------ actions
 
 def open_url(url):
     subprocess.run(["open", url], check=False)
@@ -874,37 +867,44 @@ def handle_line(line, current, view, send, queue):
             log("talk key up")
 
 
-def run():
-    fd = None
-    pending = b""
+def run(mode="usb"):
+    link = transports.make_transport(mode, log)
+    link_up = False
+    search_logged = False
     last_sent = None
     last_send_time = 0.0
     watcher = Watcher()
     verbose = "--verbose" in sys.argv
     last_heard = time.time()
-    log("allowed to press Fn:", fn_key.allowed(), "- running as", sys.executable)
+    talk_held = False
+    log("allowed to press Fn:", fn_key.allowed(), "- running as", sys.executable,
+        "- link:", mode)
     fn_key.set(False)                        # start from a known released state
     pad_page = 0
 
     def send(message):
-        os.write(fd, json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        link.send(json.dumps(message, separators=(",", ":")).encode())
 
     while True:
-        if fd is None:
-            port = find_data_port()
-            if port is None:
-                log("pad not found, retrying")
-                time.sleep(2)
-                continue
+        if not link_up:
             try:
-                fd = open_port(port)
+                where = link.open()
             except OSError as error:
-                log("cannot open", port, error)
+                log("cannot open the link to the pad:", error)
                 time.sleep(2)
                 continue
-            log("connected on", port)
+            if where is None:
+                if link.announce_search or not search_logged:
+                    log("pad not found, retrying")
+                search_logged = True
+                time.sleep(2)
+                continue
+            log("connected on", where)
+            link_up = True
+            search_logged = False
             last_sent = None
             fn_key.set(False)                # a reload may have swallowed a key-up
+            talk_held = False
             last_heard = time.time()
 
         now = time.time()
@@ -913,7 +913,7 @@ def run():
         payload = json.dumps({"v": view, "p": pending_request(now)}, separators=(",", ":"))
         try:
             if payload != last_sent or now - last_send_time > 2:
-                os.write(fd, payload.encode() + b"\n")
+                link.send(payload.encode())
                 if payload != last_sent and verbose:
                     log("sent", payload)
                 last_sent, last_send_time = payload, now
@@ -924,39 +924,62 @@ def run():
                 send({"fx": effect})
                 play("Glass" if effect == "done" else "Submarine")
 
-            if select.select([fd], [], [], 0.5)[0]:
-                pending += os.read(fd, 256)
+            lines = link.receive(0.5)
+            if lines:
                 last_heard = time.time()
-                while b"\n" in pending:
-                    raw, pending = pending.split(b"\n", 1)
+                for raw in lines:
                     if raw[:1] == b"H":          # heartbeat, with the visible page
                         digits = raw[1:].strip()
                         pad_page = int(digits) if digits.isdigit() else 0
                         continue
-                    handle_line(raw.strip().decode("ascii", "replace"), current, view, send,
-                                queue)
+                    line = raw.strip().decode("ascii", "replace")
+                    if line in ("PTT1", "PTT0"):
+                        talk_held = line == "PTT1"
+                    handle_line(line, current, view, send, queue)
             elif time.time() - last_heard > 8:
                 # The pad sends a heartbeat every 2 s. Silence means the link
                 # went stale (for example after the pad reloaded), so reopen it.
                 raise OSError("no heartbeat from the pad")
+            if talk_held and link.kind == "ble" and time.time() - last_heard > 2:
+                # Over Bluetooth the pad beats twice a second while the talk
+                # key is held. Two silent seconds mean it has gone out of
+                # range, and the key-up will never arrive.
+                log("talk key: lost touch with the pad, releasing Fn")
+                fn_key.set(False)
+                talk_held = False
         except OSError as error:
             log("pad disconnected:", error)
             fn_key.set(False)                # never leave Fn stuck down
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            fd = None
+            talk_held = False
+            link.close()
+            link_up = False
             time.sleep(1)
+
+
+def link_mode():
+    if "--ble" in sys.argv:
+        return "ble"
+    return "auto" if "--auto" in sys.argv else "usb"
+
+
+def show_key():
+    key = transports.load_key(create=True).decode()
+    print("The Bluetooth key is stored in", transports.KEY_FILE)
+    print("Add this line to settings.toml on the pad's CIRCUITPY drive, then press")
+    print("the pad's reset button once:\n")
+    print('SESSIONKEYS_BLE_KEY = "%s"\n' % key)
+    print("Anyone who has this key can act as your pad or your Mac. Do not share it.")
 
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         the_view = build_view(load_sessions(), time.time())[0]
         print(json.dumps({"v": the_view, "p": pending_request(time.time())}, indent=2))
+    elif "--ble-key" in sys.argv:
+        show_key()
     else:
         try:
-            run()
+            run(link_mode())
         except KeyboardInterrupt:
             pass
         finally:

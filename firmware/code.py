@@ -22,6 +22,10 @@
 # The pad answers with lines: "J", "T", "S", "Q <n>", "R <n>", "A <id>",
 # "D <id>", "O <id> <n>", "PTT1", "PTT0", and "H<page>" as a heartbeat.
 #
+# The lines travel over USB, or over Bluetooth once a key is set up: see
+# padlink.py (which must be copied to the pad next to this file) and
+# docs/bluetooth.md.
+#
 # Libraries in /lib: adafruit_hx8357, adafruit_display_text, neopixel,
 #                    adafruit_tsc2007
 # Memory is tight on this board: only the visible page holds its text, and
@@ -30,6 +34,7 @@
 import gc
 import json
 import math
+import os
 import time
 
 import adafruit_tsc2007
@@ -38,7 +43,7 @@ import digitalio
 import displayio
 import neopixel
 import terminalio
-import usb_cdc
+import padlink
 # bitmap_label draws each piece of text into one small bitmap. The plain
 # label makes a separate object per character, which runs this board out of
 # memory.
@@ -132,34 +137,15 @@ def inside(box, x, y):
 
 
 # ---- Link to the Mac (set up early: the screen code sends page changes) ----
-serial = usb_cdc.data
-if serial:
-    serial.timeout = 0
-buffer = b""
-
-
-def send(line):
-    if serial:
-        serial.write(line.encode() + b"\n")
+# USB always; Bluetooth too if settings.toml holds SESSIONKEYS_BLE_KEY.
+link = padlink.Link(os.getenv("SESSIONKEYS_BLE_KEY") or "")
+send = link.send
 
 
 def read_messages():
     """Every complete message from the Mac that has arrived, oldest first."""
-    global buffer
-    waiting = serial.in_waiting if serial else 0
-    if not waiting:
-        return ()
-    if waiting > 3000 or len(buffer) > 3000:
-        # A backlog built up (for example while starting). Memory is too
-        # tight to hold it, and the Mac repeats the latest state every 2 s.
-        serial.reset_input_buffer()
-        buffer = b""
-        return ()
-    buffer += serial.read(waiting)
-    lines = buffer.split(b"\n")
-    buffer = lines[-1]
     messages = []
-    for line in lines[:-1][-2:]:        # only the newest matter
+    for line in link.read_lines():      # only the newest two; older ones are stale
         try:
             messages.append(json.loads(line))
         except ValueError:
@@ -857,8 +843,10 @@ while True:
     if dirty:
         display.refresh()
 
-    # A heartbeat lets the Mac helper notice a dead link and reconnect.
-    if now - last_heartbeat > 2:
+    # A heartbeat lets the Mac helper notice a dead link and reconnect. Over
+    # Bluetooth it beats faster while the talk key is held, so the helper can
+    # let go of Fn quickly if the pad goes out of range in mid-sentence.
+    if now - last_heartbeat > (0.5 if talk_down and link.ble else 2):
         last_heartbeat = now
         send("H%d" % page)           # also tells the Mac which page is showing
         beats += 1
