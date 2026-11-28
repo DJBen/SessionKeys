@@ -38,10 +38,12 @@ import os
 import time
 
 import adafruit_tsc2007
+import analogio
 import board
 import digitalio
 import displayio
 import neopixel
+import supervisor
 import terminalio
 import padlink
 # bitmap_label draws each piece of text into one small bitmap. The plain
@@ -173,15 +175,81 @@ NOW, PLAN, STEPS, QUEUE = range(4)
 # -- Coloured band across the top, shared by every page.
 band, band_palette = block(480, BAND_H, SCENES["off"][0], 0, 0)
 band_text = text(2, WHITE, 12, 6)
-band_right = text(2, WHITE, 468, 6, anchor=(1, 0))
+band_right = text(2, WHITE, 434, 6, anchor=(1, 0))
 runner, runner_palette = block(72, 4, WHITE, 0, BAND_H)
-STOP_BOX = (392, 4, 80, 32)
+STOP_BOX = (354, 4, 80, 32)
 stop_button, _ = block(STOP_BOX[2], STOP_BOX[3], 0xD00000, STOP_BOX[0], STOP_BOX[1])
 stop_label = text(2, WHITE, STOP_BOX[0] + 40, STOP_BOX[1] + 16, anchor=(0.5, 0.5))
 stop_label.text = "STOP"
 for item in (band, band_text, band_right, runner, stop_button, stop_label):
     root.append(item)
 runner.hidden = stop_button.hidden = stop_label.hidden = True
+
+# -- Battery gauge: a small dark chip in the band's top-right corner, so it
+#    reads the same on every band colour. White = on battery, amber = 20% or
+#    less, red = 10% or less, green = a computer is on the USB cable.
+BATT_CELLS = 18                         # width of the fill, in pixels
+BATT_CURVE = ((3.30, 0), (3.50, 5), (3.65, 20), (3.75, 40), (3.85, 60), (4.00, 80), (4.15, 100))
+batt_chip, _ = block(32, 20, 0x101010, 442, 10)
+batt_bitmap = displayio.Bitmap(26, 14, 3)
+batt_palette = displayio.Palette(3)
+batt_palette.make_transparent(0)
+batt_palette[1] = 0xB0B0B0              # outline
+batt_palette[2] = WHITE                 # fill
+for bx in range(24):
+    for by in range(14):
+        if bx < 2 or bx > 21 or by < 2 or by > 11:
+            batt_bitmap[bx, by] = 1
+for by in range(4, 10):
+    batt_bitmap[24, by] = batt_bitmap[25, by] = 1
+root.append(batt_chip)
+root.append(displayio.TileGrid(batt_bitmap, pixel_shader=batt_palette, x=445, y=13))
+batt_pin = analogio.AnalogIn(board.VOLTAGE_MONITOR)
+batt_shown = None
+batt_percent = 0
+
+
+def read_battery():
+    """Battery charge, 0 to 100, from its voltage (the pin sees half of it)."""
+    total = 0
+    for _ in range(8):
+        total += batt_pin.value
+    volts = total / 8 * 3.3 / 65535 * 2
+    low_v, low_p = BATT_CURVE[0]
+    if volts <= low_v:
+        return 0
+    for high_v, high_p in BATT_CURVE[1:]:
+        if volts <= high_v:
+            return int(low_p + (high_p - low_p) * (volts - low_v) / (high_v - low_v))
+        low_v, low_p = high_v, high_p
+    return 100
+
+
+def paint_battery():
+    """Redraw the gauge if it would look different; True if it changed."""
+    global batt_shown, batt_percent
+    batt_percent = read_battery()
+    cells = max(1, (batt_percent * BATT_CELLS + 50) // 100)
+    if supervisor.runtime.usb_connected:
+        colour = 0x40FF60
+    elif batt_percent <= 10:
+        colour = 0xFF3030
+    elif batt_percent <= 20:
+        colour = AMBER
+    else:
+        colour = WHITE
+    if (cells, colour) == batt_shown:
+        return False
+    batt_shown = (cells, colour)
+    batt_palette[2] = colour
+    for bx in range(BATT_CELLS):
+        value = 2 if bx < cells else 0
+        for by in range(4, 10):
+            batt_bitmap[3 + bx, by] = value
+    return True
+
+
+paint_battery()
 
 # -- NOW page
 page_now = displayio.Group()
@@ -370,7 +438,7 @@ def paint_band():
         right = ""
     stop = scene in ("work", "trouble") and page == NOW
     stop_button.hidden = stop_label.hidden = not stop
-    band_right.anchored_position = (380 if stop else 468, 6)
+    band_right.anchored_position = (346 if stop else 434, 6)
     band_text.text = left[:30]
     band_right.text = right[:14]
     runner.hidden = scene not in ("work", "talk")
@@ -855,5 +923,7 @@ while True:
         beats += 1
         gc.collect()
         if beats % 15 == 0:          # every 30 s, for the USB console
-            print("free memory:", gc.mem_free())
+            print("free memory:", gc.mem_free(), " battery:", batt_percent, "%")
+            if paint_battery():
+                display.refresh()
     time.sleep(0.005)
