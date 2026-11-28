@@ -12,6 +12,7 @@ the real radio, the real board or macOS behave as the stand-ins do.
 
 import hashlib
 import hmac
+import base64
 import json
 import os
 import random
@@ -143,6 +144,21 @@ class Bluetooth(PadLinkCase):
         got = [mac.channel.unseal(line) for line in mac.lines]
         self.assertEqual(got, [b"O 0123456789abcdef0123456789abcdef 2", b"PTT1"])
         self.assertEqual(usb_cdc.data.written, b"")             # nothing leaked to USB
+
+    def test_hidden_text_is_unreadable_on_the_air_and_readable_on_the_pad(self):
+        link = self.link()
+        mac = Mac()
+        mac.handshake(link)
+        words = "refactor the login page, then run the tests " * 4
+        first, second = mac.channel.conceal(words.encode()), mac.channel.conceal(words.encode())
+        self.assertNotEqual(first, second)                      # fresh every time
+        self.assertNotIn(b"login", base64.b64decode(first))
+        self.assertEqual(link.reveal(first), words)
+        self.assertEqual(link.reveal(second), words)
+        self.assertEqual(link.reveal("not base64 !!"), "")
+        other = padlink.Link(KEY)                               # no trusted Mac
+        self.assertEqual(other.reveal(first), "")
+        self.assertIsNone(transport.SecureChannel(b"k").conceal(b"x"))
 
     def test_usb_is_ignored_while_bluetooth_is_trusted_and_returns_after(self):
         link = self.link()
@@ -385,6 +401,7 @@ class HelperLoop(unittest.TestCase):
             "time": clock, "fn_key": fn, "touch_alive": lambda: None,
             "load_sessions": lambda: [], "build_view": build_view,
             "pending_request": lambda now: None, "play": lambda sound: None,
+            "read_draft": lambda: None,
             "log": lambda *parts: logs.append(" ".join(str(p) for p in parts)),
         }
         saved = {name: getattr(sessionkeys, name) for name in replaced}

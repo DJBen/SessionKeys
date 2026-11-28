@@ -38,6 +38,16 @@ This was the main worry, and it fits. Measured on the pad:
 | USB-only program, before any of this | about 42,000 bytes |
 | Bluetooth program, radio on, nothing connected | about 34,000 |
 | Connected over Bluetooth, battery gauge included | about 28,000, steady |
+| After replacing the label library with the `Text` class (measured on USB, radio on) | about 62,000 |
+
+The last row is the result of a memory review. Measured stage by stage at
+start-up, the screen's text labels were the largest cost by far: about 49 KB
+of the board's 130 KB, and every change of text asked for a fresh block of up
+to 3.6 KB, which is what failed when memory was in small pieces.
+`firmware/code.py` now draws text with its own small `Text` class: a grid of
+windows onto the built-in font's picture. Changing text only changes which
+letter each window shows, so no memory is requested after start-up, and the
+`adafruit_display_text` library is no longer loaded.
 
 - The pad code does **not** use the `adafruit_ble` library. It calls the
   built-in `_bleio` module directly. Compiled, the parts of `adafruit_ble`
@@ -143,6 +153,13 @@ cannot change them or answer them. A stranger can also keep connecting to make
 the pad unavailable over Bluetooth (USB is unaffected). Hiding the text would
 need encryption on top; `aesio` is built into the board if that is wanted
 later.
+
+One thing is hidden: the text waiting in Claude's prompt box, which the pad
+shows so a dictated prompt can be checked before sending. Over Bluetooth the
+helper mixes it with a keystream made from the connection's key and a fresh
+random number (`conceal()` in `host/transport.py`, `reveal()` in
+`firmware/padlink.py`), so a sniffer sees only noise for that field. Over USB
+it travels as it is.
 
 Also recommended, one more line in `settings.toml` on the pad:
 `CIRCUITPY_BLE_WORKFLOW = false`. It turns off CircuitPython's own

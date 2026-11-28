@@ -17,6 +17,7 @@ done by ble_bridge.py in a separate process; see docs/bluetooth.md.
 
 import glob
 import hashlib
+import base64
 import hmac
 import os
 import select
@@ -108,6 +109,24 @@ class SecureChannel:
         self.sent += 1
         count = b"%08x" % self.sent
         return body + count + _mac(self.session, b"h", count, body)[:8].hex().encode()
+
+    def conceal(self, text):
+        """Hide a short piece of text from other radios; the pad's reveal() undoes it.
+
+        Lines are otherwise readable by anyone listening, which is fine for
+        session titles but not for what the user is typing. The text is mixed
+        with a keystream made from this connection's key and a fresh random
+        number, then written as base64.
+        """
+        if self.session is None:
+            return None
+        nonce = os.urandom(8)
+        out = bytearray(text)
+        for start in range(0, len(out), 32):
+            pad = _mac(self.session, b"d", nonce, bytes((start // 32,)))
+            for i in range(start, min(start + 32, len(out))):
+                out[i] ^= pad[i - start]
+        return base64.b64encode(nonce + bytes(out)).decode()
 
     def unseal(self, line):
         """The message inside a line from the pad, or None if it is not genuine."""
@@ -385,6 +404,9 @@ class BleTransport:
             raise OSError("bluetooth link is not up")
         self._tell(b"D" + self.channel.seal(line))
 
+    def conceal(self, text):
+        return self.channel.conceal(text) if self.ready else None
+
     def receive(self, timeout):
         if not self.ready:
             raise OSError("bluetooth link is not up")
@@ -437,6 +459,10 @@ class AutoTransport:
 
     def send(self, line):
         self.current.send(line)
+
+    def conceal(self, text):
+        hide = getattr(self.current, "conceal", None)
+        return hide(text) if hide else None
 
     def receive(self, timeout):
         return self.current.receive(timeout)

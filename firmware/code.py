@@ -7,6 +7,7 @@
 #   TROUBLE  red     no activity for a while
 #   IDLE     violet  nothing recent: a clock and the last result
 #   TALK     pink    while the talk key is held
+#   DRAFT    teal    text is waiting in Claude's prompt box: CLEAR and SEND
 # Tabs along the bottom also give PLAN, STEPS and QUEUE pages. The pad jumps
 # back to NOW when Claude asks something, finishes, or gets stuck.
 #
@@ -18,18 +19,21 @@
 #          "nf","add","del","dur","idle","attn",
 #          "steps":[[text,code]],"hist":[...],"q":[{"t","st","age"}]},
 #    "p": {"id","tool","text","opts":[...]} or null}
+#    "d": start of the text in the prompt box ("dx" = the same, hidden for
+#         Bluetooth), "dn": its length in words}
 #   {"fx": "done" | "needs"}      flash the key lights
 # The pad answers with lines: "J", "T", "S", "Q <n>", "R <n>", "A <id>",
-# "D <id>", "O <id> <n>", "PTT1", "PTT0", and "H<page>" as a heartbeat.
+# "D <id>", "O <id> <n>", "C" (clear the box), "X" (send it), "PTT1", "PTT0",
+# and "H<page>" as a heartbeat.
 #
 # The lines travel over USB, or over Bluetooth once a key is set up: see
 # padlink.py (which must be copied to the pad next to this file) and
 # docs/bluetooth.md.
 #
-# Libraries in /lib: adafruit_hx8357, adafruit_display_text, neopixel,
-#                    adafruit_tsc2007
-# Memory is tight on this board: only the visible page holds its text, and
-# all key presses on the Mac are made by the helper, not by the pad.
+# Libraries in /lib: adafruit_hx8357, neopixel, adafruit_tsc2007
+# Memory is tight on this board: text is drawn by the small Text class below
+# rather than a label library, only the visible page holds details, and all
+# key presses on the Mac are made by the helper, not by the pad.
 
 # Make room for this program's ~170 global names now, while memory is still
 # empty. Otherwise the table of names has to grow half-way through start-up,
@@ -56,10 +60,6 @@ import neopixel
 import supervisor
 import terminalio
 import padlink
-# bitmap_label draws each piece of text into one small bitmap. The plain
-# label makes a separate object per character, which runs this board out of
-# memory.
-from adafruit_display_text import bitmap_label as label
 from adafruit_hx8357 import HX8357
 from fourwire import FourWire
 
@@ -101,6 +101,7 @@ SCENES = {
     "stopped": (0x505050, 0xB0B0B0),
     "idle":    (0x5A30B0, 0xC8B0FF),
     "talk":    (0xC01840, 0xFF90B0),
+    "draft":   (0x007888, 0x90F0F8),
     "off":     (0x303030, 0x909090),
 }
 AMBER = 0xFFA000
@@ -137,9 +138,102 @@ def wrap(text, width, max_lines):
     return "\n".join(lines)
 
 
-def text(scale, colour, x, y, anchor=(0, 0)):
-    return label.Label(FONT, text="", scale=scale, color=colour, line_spacing=1.0,
-                       anchor_point=anchor, anchored_position=(x, y))
+GLYPH_W, GLYPH_H = FONT.get_bounding_box()[:2]      # 6 x 12 pixels
+
+
+class Text(displayio.Group):
+    """A fixed box of letters, cols wide and rows tall.
+
+    The built-in font is one long picture holding every letter side by side.
+    This shows a grid of small windows onto that picture, and writing text
+    only changes which letter each window looks at. So after start-up no new
+    memory is ever needed for text, however often it changes. (A label
+    library draws a fresh picture for every change, and on this board the
+    memory for it is often not there.)
+
+    anchor works like a label's: (0, 0) puts the top-left of the text at
+    x, y; (1, 0) the top-right; (0.5, 0.5) the middle.
+    """
+
+    def __init__(self, scale, colour, x, y, anchor, cols, rows):
+        super().__init__(scale=scale)
+        self._palette = displayio.Palette(2)
+        self._palette.make_transparent(0)
+        self._palette[1] = colour
+        self._grid = displayio.TileGrid(FONT.bitmap, pixel_shader=self._palette,
+                                        width=cols, height=rows,
+                                        tile_width=GLYPH_W, tile_height=GLYPH_H)
+        self.append(self._grid)
+        self._size = (cols, rows)
+        self._anchor = anchor
+        self._at = (x, y)
+        self._text = ""
+        self._nudge = (0, 0)
+        self._place()
+
+    def _place(self):
+        cols, rows = self._size
+        self.x = int(self._at[0] - self._anchor[0] * cols * GLYPH_W * self.scale) + self._nudge[0]
+        self.y = int(self._at[1] - self._anchor[1] * rows * GLYPH_H * self.scale) + self._nudge[1]
+
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, value):
+        if value == self._text:
+            return
+        self._text = value
+        cols, rows = self._size
+        across, down = self._anchor
+        lines = value.split("\n")[:rows] if value else ()
+        top = int(down * (rows - len(lines)))
+        grid = self._grid
+        for r in range(rows):
+            line = lines[r - top][:cols] if 0 <= r - top < len(lines) else ""
+            left = int(across * (cols - len(line)))
+            for c in range(cols):
+                i = c - left
+                tile = ord(line[i]) - 32 if 0 <= i < len(line) else 0
+                if not 0 <= tile < 95:
+                    tile = 31                   # "?" for a letter the font lacks
+                if grid[c, r] != tile:
+                    grid[c, r] = tile
+        # Centred text that leaves an odd number of spare cells sits half a
+        # cell off; nudge the whole box to make up for it.
+        nudge = (0, 0)
+        if lines and (across == 0.5 or down == 0.5):
+            nudge = ((cols - len(lines[0][:cols])) % 2 * GLYPH_W * self.scale // 2
+                     if across == 0.5 else 0,
+                     (rows - len(lines)) % 2 * GLYPH_H * self.scale // 2
+                     if down == 0.5 else 0)
+        if nudge != self._nudge:
+            self._nudge = nudge
+            self._place()
+
+    @property
+    def color(self):
+        return self._palette[1]
+
+    @color.setter
+    def color(self, value):
+        if self._palette[1] != value:
+            self._palette[1] = value
+
+    @property
+    def anchored_position(self):
+        return self._at
+
+    @anchored_position.setter
+    def anchored_position(self, value):
+        if value != self._at:
+            self._at = value
+            self._place()
+
+
+def text(scale, colour, x, y, anchor=(0, 0), cols=38, rows=1):
+    return Text(scale, colour, x, y, anchor, cols, rows)
 
 
 def block(width, height, colour, x, y):
@@ -193,12 +287,12 @@ NOW, PLAN, STEPS, QUEUE = range(4)
 
 # -- Coloured band across the top, shared by every page.
 band, band_palette = block(480, BAND_H, SCENES["off"][0], 0, 0)
-band_text = text(2, WHITE, 12, 6)
-band_right = text(2, WHITE, 434, 6, anchor=(1, 0))
+band_text = text(2, WHITE, 12, 6, cols=30)
+band_right = text(2, WHITE, 434, 6, anchor=(1, 0), cols=14)
 runner, runner_palette = block(72, 4, WHITE, 0, BAND_H)
 STOP_BOX = (354, 4, 80, 32)
 stop_button, _ = block(STOP_BOX[2], STOP_BOX[3], 0xD00000, STOP_BOX[0], STOP_BOX[1])
-stop_label = text(2, WHITE, STOP_BOX[0] + 40, STOP_BOX[1] + 16, anchor=(0.5, 0.5))
+stop_label = text(2, WHITE, STOP_BOX[0] + 40, STOP_BOX[1] + 16, anchor=(0.5, 0.5), cols=4)
 stop_label.text = "STOP"
 for item in (band, band_text, band_right, runner, stop_button, stop_label):
     root.append(item)
@@ -272,13 +366,13 @@ paint_battery()
 
 # -- NOW page
 page_now = displayio.Group()
-title = text(3, WHITE, 12, TOP)
-clock = text(7, WHITE, 240, TOP + 4, anchor=(0.5, 0))
-activity = text(2, 0xD0D0D0, 12, 134)
+title = text(3, WHITE, 12, TOP, cols=26, rows=2)
+clock = text(7, WHITE, 240, TOP + 4, anchor=(0.5, 0), cols=5)
+activity = text(2, 0xD0D0D0, 12, 134, rows=2)
 info_line = text(2, WHITE, 12, 194)
-stat_add = text(2, 0x40FF60, 150, 194)
-stat_del = text(2, 0xFF6060, 250, 194)
-stat_dur = text(2, GREY, 468, 194, anchor=(1, 0))
+stat_add = text(2, 0x40FF60, 150, 194, cols=7)
+stat_del = text(2, 0xFF6060, 250, 194, cols=7)
+stat_dur = text(2, GREY, 468, 194, anchor=(1, 0), cols=12)
 BAR_W = 456
 progress_bitmap = displayio.Bitmap(BAR_W, 10, 2)
 progress_palette = displayio.Palette(2)
@@ -290,16 +384,19 @@ for item in (title, clock, activity, info_line, stat_add, stat_del, stat_dur,
              progress, zone_line):
     page_now.append(item)
 progress.hidden = True
+draft_text = text(2, WHITE, 12, TOP, rows=5)     # the draft scene's text
+page_now.append(draft_text)
 
 REPLY_BOXES = ((12, 222, 148, 52), (166, 222, 148, 52), (320, 222, 148, 52))
 reply_buttons = []
 for box in REPLY_BOXES:
-    button, _ = block(box[2], box[3], 0x0050C8, box[0], box[1])
-    caption = text(2, WHITE, box[0] + box[2] // 2, box[1] + box[3] // 2, anchor=(0.5, 0.5))
+    button, palette = block(box[2], box[3], 0x0050C8, box[0], box[1])
+    caption = text(2, WHITE, box[0] + box[2] // 2, box[1] + box[3] // 2, anchor=(0.5, 0.5),
+                   cols=12, rows=2)
     button.hidden = caption.hidden = True
     page_now.append(button)
     page_now.append(caption)
-    reply_buttons.append((button, caption))
+    reply_buttons.append((button, caption, palette))
 reply_count = 0
 
 # -- PLAN page
@@ -312,7 +409,7 @@ for i in range(8):
 
 # -- STEPS page
 page_steps = displayio.Group()
-steps_body = text(2, 0xD0D0D0, 12, TOP)
+steps_body = text(2, 0xD0D0D0, 12, TOP, rows=8)
 page_steps.append(steps_body)
 
 # -- QUEUE page
@@ -334,7 +431,7 @@ page = NOW
 tab_parts = []
 for i, name in enumerate(TAB_NAMES):
     back, palette = block(118, TAB_H, 0x181818, i * 120 + 1, TAB_Y)
-    caption = text(2, GREY, i * 120 + 60, TAB_Y + TAB_H // 2, anchor=(0.5, 0.5))
+    caption = text(2, GREY, i * 120 + 60, TAB_Y + TAB_H // 2, anchor=(0.5, 0.5), cols=5)
     caption.text = name
     root.append(back)
     root.append(caption)
@@ -346,16 +443,16 @@ ask.hidden = True
 root.append(ask)
 ask_back, _ = block(480, 320, 0x000000, 0, 0)
 ask_band, _ = block(480, BAND_H, SCENES["ask"][0], 0, 0)
-ask_head = text(2, WHITE, 12, 6)
-ask_tool = text(3, WHITE, 12, TOP)
-ask_text = text(2, 0xE0E0E0, 12, 92)
+ask_head = text(2, WHITE, 12, 6, cols=30)
+ask_tool = text(3, WHITE, 12, TOP, cols=24)
+ask_text = text(2, 0xE0E0E0, 12, 92, rows=5)
 DENY_BOX = (12, 234, 220, 78)
 ALLOW_BOX = (248, 234, 220, 78)
 deny_button, deny_palette = block(DENY_BOX[2], DENY_BOX[3], 0xB00000, DENY_BOX[0], DENY_BOX[1])
 allow_button, allow_palette = block(ALLOW_BOX[2], ALLOW_BOX[3], 0x008000, ALLOW_BOX[0], ALLOW_BOX[1])
-deny_label = text(3, WHITE, DENY_BOX[0] + 110, DENY_BOX[1] + 39, anchor=(0.5, 0.5))
+deny_label = text(3, WHITE, DENY_BOX[0] + 110, DENY_BOX[1] + 39, anchor=(0.5, 0.5), cols=7)
 deny_label.text = "DENY"
-allow_label = text(3, WHITE, ALLOW_BOX[0] + 110, ALLOW_BOX[1] + 39, anchor=(0.5, 0.5))
+allow_label = text(3, WHITE, ALLOW_BOX[0] + 110, ALLOW_BOX[1] + 39, anchor=(0.5, 0.5), cols=7)
 allow_label.text = "APPROVE"
 for item in (ask_back, ask_band, ask_head, ask_tool, ask_text, deny_button, allow_button,
              deny_label, allow_label):
@@ -365,7 +462,8 @@ OPTION_BOXES = ((8, 172, 228, 66), (244, 172, 228, 66),
 option_buttons = []
 for box in OPTION_BOXES:
     button, _ = block(box[2], box[3], 0x0050C8, box[0], box[1])
-    caption = text(2, WHITE, box[0] + box[2] // 2, box[1] + box[3] // 2, anchor=(0.5, 0.5))
+    caption = text(2, WHITE, box[0] + box[2] // 2, box[1] + box[3] // 2, anchor=(0.5, 0.5),
+                   cols=18, rows=2)
     button.hidden = caption.hidden = True
     ask.append(button)
     ask.append(caption)
@@ -385,6 +483,8 @@ connected = False
 talk_down = False        # the talk key is physically held
 talking = False          # the pink TALK scene is showing
 handsfree = False        # a double tap started hands-free dictation
+draft = ""               # the start of the text waiting in Claude's prompt box
+draft_words = 0
 live_frame = -1
 reply_lock_until = 0.0   # ignore repeat taps on an answer button until then
 note_until = 0.0         # a temporary message is showing in the band until then
@@ -397,6 +497,8 @@ def current_view():
 def pick_scene(view):
     if talking:
         return "talk"
+    if draft and connected:
+        return "draft"
     if not connected or not view:
         return "off"
     status = view.get("st")
@@ -442,6 +544,9 @@ def paint_band():
             left, right = "IDLE", ("done " + age + " ago") if age else ""
         elif scene == "talk":
             left, right = "LISTENING", ""
+        elif scene == "draft":
+            left = "READY TO SEND"
+            right = "%d word%s" % (draft_words, "" if draft_words == 1 else "s")
         elif scene == "stopped":
             left, right = "STOPPED", age
         else:
@@ -472,12 +577,14 @@ def render_now():
     view = current_view() or {}
     accent = SCENES[scene][1]
     idle = scene == "idle"
-    title.hidden = idle
+    drafting = scene == "draft"
+    title.hidden = idle or drafting
     clock.hidden = not idle
     clock.text = view.get("idle", "") if idle else ""
     clock.color = accent
-    title.text = "" if idle else wrap(view.get("t", "") or "No session", 26, 2)
+    title.text = "" if title.hidden else wrap(view.get("t", "") or "No session", 26, 2)
     activity.color = accent
+    draft_text.text = wrap(draft, 38, 5) if drafting else ""
 
     replies = []
     plan = view.get("plan")
@@ -492,6 +599,13 @@ def render_now():
         else:
             activity.text = "Speak now. Release to finish,\nthen the bottom key sends it."
         info_line.text = ""
+    elif drafting:
+        # What is typed or dictated in Claude's prompt box, to check at a
+        # glance before sending it.
+        activity.text = ""
+        info_line.text = "The bottom key sends it too"
+        info_line.color = accent
+        replies = ("CLEAR", "", "SEND")
     elif scene == "off":
         activity.text = ""
         info_line.text = ""
@@ -525,11 +639,12 @@ def render_now():
             elif scene == "ask":
                 zone_line.text = "Answer in the Claude app"
 
-    reply_count = len(replies)
-    for i, (button, caption) in enumerate(reply_buttons):
-        visible = i < reply_count
+    reply_count = 0 if drafting else len(replies)
+    for i, (button, caption, palette) in enumerate(reply_buttons):
+        visible = i < len(replies) and bool(replies[i])
         button.hidden = caption.hidden = not visible
         caption.text = wrap(replies[i], 12, 2) if visible else ""
+        palette[0] = 0x0050C8 if not drafting else 0x008000 if i else 0x8A2020
 
 
 def fill_page():
@@ -608,6 +723,19 @@ def show_view(view):
         status_colour, status_effect, attention = 0x202020, "off", False
     refresh_scene(jump=True)
     fill_page()
+    return True
+
+
+def show_draft(words, count):
+    """Show (or stop showing) the text waiting in Claude's prompt box."""
+    global draft, draft_words
+    if words == draft and count == draft_words:
+        return False
+    appeared = bool(words) and not draft
+    draft, draft_words = words, count
+    if appeared and page != NOW:
+        show_page(NOW)
+    refresh_scene()
     return True
 
 
@@ -777,6 +905,16 @@ def handle_tap(x, y):
         show_page(min(3, max(0, x // 120)))
         return True
     if page == NOW:
+        if scene == "draft":
+            # CLEAR and SEND act on the Mac's prompt box; other taps do nothing.
+            for index in (0, 2):
+                if inside(REPLY_BOXES[index], x, y) and time.monotonic() >= reply_lock_until:
+                    reply_lock_until = time.monotonic() + 1.5
+                    send("X" if index else "C")
+                    band_text.text = "SENDING..." if index else "CLEARING..."
+                    note_until = time.monotonic() + 2
+                    return True
+            return False
         if not stop_button.hidden and inside(STOP_BOX, x, y):
             send("S")
             return False
@@ -832,6 +970,10 @@ while True:
         if "v" in message:
             dirty |= show_view(message.get("v"))
             dirty |= show_request(message.get("p"))
+            if "dx" in message:                 # hidden from other radios
+                dirty |= show_draft(link.reveal(message["dx"]), message.get("dn", 0))
+            else:
+                dirty |= show_draft(message.get("d", ""), message.get("dn", 0))
 
     if note_until and now > note_until:      # a temporary band message expires
         note_until = 0.0
@@ -843,6 +985,7 @@ while True:
         connected = online
         if not online:
             shown_view = "unset"
+            draft = ""
             dirty |= show_request(None)
         refresh_scene()
         dirty = True
@@ -902,7 +1045,11 @@ while True:
             pixels[JUMP_PIXEL] = (255, 255, 255)
         elif not connected:
             pixels[JUMP_PIXEL] = (0, 0, 0)
-        elif not ask.hidden or attention:
+        elif not ask.hidden:
+            pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
+        elif scene == "draft":
+            pixels[JUMP_PIXEL] = (0, 150, 190)      # this key will send the draft
+        elif attention:
             pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
         else:
             pixels[JUMP_PIXEL] = scaled(status_colour, light_level(status_effect, now))

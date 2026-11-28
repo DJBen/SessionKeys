@@ -124,6 +124,23 @@ class Link:
         lines, self._usb_pending = _drain(self.usb, self._usb_pending)
         return lines[-2:]
 
+    def reveal(self, blob):
+        # Undo the Mac's conceal(): text it hid from other radios ("dx").
+        if not self.ble:
+            return ""
+        try:
+            import binascii
+            data = binascii.a2b_base64(blob)
+            out = bytearray(data[8:])
+            for start in range(0, len(out), 32):
+                pad = self._session.digest(b"d", data[:8], bytes((start // 32,)))
+                for i in range(start, min(start + 32, len(out))):
+                    out[i] ^= pad[i - start]
+            return str(out, "utf-8")
+        except Exception as error:
+            print("bluetooth:", error)
+            return ""
+
     # ---- Bluetooth -----------------------------------------------------------
     def _start_bluetooth(self, key, name):
         global hashlib

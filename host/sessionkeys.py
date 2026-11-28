@@ -556,21 +556,29 @@ fn_key = FnKey()
 
 
 class ClaudeWindow:
-    """Answers one question: is Claude in front with text waiting in its prompt box?
+    """Reads and acts on the prompt box of the Claude app while it is in front.
 
     Uses macOS accessibility, which this helper is already allowed to use for
-    the Fn key. It reads only the kind of control that has focus and whether
-    its text is empty; the text itself is never stored, logged or sent.
+    the Fn key. It looks only at the control that has focus, and only when
+    that is Claude's prompt box. The start of the text in the box is shown on
+    the pad (hidden from other radios over Bluetooth); it is never written to
+    the log or to disk.
     """
 
     BUNDLE = "com.anthropic.claudefordesktop"
     UTF8 = 0x08000100
     RETURN_KEY = 36
     ESCAPE_KEY = 53
+    TAB_KEY = 48
+    DELETE_KEY = 51
+    A_KEY = 0
+    COMMAND = 0x100000          # kCGEventFlagMaskCommand
 
     def __init__(self, keys):
         self.keys = keys            # the FnKey object, for its loaded libraries
         self.enabled_pid = None
+        self.claude_pid = self.claude_asn = None    # the Claude app, once seen in front
+        self.other_apps = set()     # front apps already known not to be Claude
         self.ready = bool(keys.cg)
         if not self.ready:
             return
@@ -630,16 +638,39 @@ class ClaudeWindow:
         except (OSError, subprocess.SubprocessError):
             return None
 
-    def prompt_waiting(self):
-        """True when Claude is in front and its focused prompt box has text."""
-        if not self.ready or not self.keys.allowed():
-            return False
+    def claude_in_front(self):
+        """Like front_pid(), but cheaper, for asking twice a second: once
+        Claude has been seen in front, one quick question to macOS is enough."""
+        try:
+            front = subprocess.run(["lsappinfo", "front"], capture_output=True,
+                                   text=True, timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if self.claude_pid and front == self.claude_asn:
+            return self.claude_pid
+        if front in self.other_apps:
+            return None
         pid = self.front_pid()
+        if pid:
+            self.claude_pid, self.claude_asn = pid, front
+        else:
+            if len(self.other_apps) > 200:
+                self.other_apps.clear()
+            self.other_apps.add(front)
+        return pid
+
+    def prompt(self):
+        """(text, hint) of Claude's prompt box if Claude is in front and the
+        box has the keyboard; otherwise None. The hint is the grey text the
+        app shows in an empty box."""
+        if not self.ready or not self.keys.allowed():
+            return None
+        pid = self.claude_in_front()
         if pid is None:
-            return False
+            return None
         app = self.keys.ax.AXUIElementCreateApplication(pid)
         if not app:
-            return False
+            return None
         try:
             if pid != self.enabled_pid:
                 # Ask the app to expose its controls to accessibility tools.
@@ -651,16 +682,22 @@ class ClaudeWindow:
                 time.sleep(0.3)
             focused = self._attribute(app, "AXFocusedUIElement")
             if not focused:
-                return False
+                return None
             try:
-                role = self._text(self._attribute(focused, "AXRole"))
-                label = self._text(self._attribute(focused, "AXDescription"))
-                value = self._text(self._attribute(focused, "AXValue"))
+                if (self._text(self._attribute(focused, "AXRole")) != "AXTextArea"
+                        or self._text(self._attribute(focused, "AXDescription")) != "Prompt"):
+                    return None
+                return ((self._text(self._attribute(focused, "AXValue")) or "").strip(),
+                        self._text(self._attribute(focused, "AXPlaceholderValue")) or "")
             finally:
                 self.keys.cf.CFRelease(focused)
-            return role == "AXTextArea" and label == "Prompt" and bool((value or "").strip())
         finally:
             self.keys.cf.CFRelease(app)
+
+    def prompt_waiting(self):
+        """True when Claude is in front and its focused prompt box has text."""
+        found = self.prompt()
+        return bool(found and found[0])
 
     # Labels this helper will never press as a button, whatever a session
     # offers: permission decisions stay on the pad's own APPROVE / DENY flow.
@@ -711,25 +748,7 @@ class ClaudeWindow:
 
     def prompt_focused(self):
         """True when Claude is in front with its prompt box focused (empty or not)."""
-        if not self.ready or not self.keys.allowed():
-            return False
-        pid = self.front_pid()
-        if pid is None:
-            return False
-        app = self.keys.ax.AXUIElementCreateApplication(pid)
-        if not app:
-            return False
-        try:
-            focused = self._attribute(app, "AXFocusedUIElement")
-            if not focused:
-                return False
-            try:
-                return (self._text(self._attribute(focused, "AXRole")) == "AXTextArea"
-                        and self._text(self._attribute(focused, "AXDescription")) == "Prompt")
-            finally:
-                self.keys.cf.CFRelease(focused)
-        finally:
-            self.keys.cf.CFRelease(app)
+        return self.prompt() is not None
 
     def type_text(self, text):
         """Type text as if from the keyboard, a few characters per event."""
@@ -750,16 +769,36 @@ class ClaudeWindow:
     def press_return(self):
         self.press_key(self.RETURN_KEY)
 
-    def press_key(self, keycode):
+    def press_key(self, keycode, flags=0):
         for down in (True, False):
             event = self.keys.cg.CGEventCreateKeyboardEvent(None, keycode, down)
             if event:
+                if flags:
+                    self.keys.cg.CGEventSetFlags(event, flags)
                 self.keys.cg.CGEventPost(0, event)
                 self.keys.cf.CFRelease(event)
             time.sleep(0.02)
 
 
 claude_window = ClaudeWindow(fn_key)
+
+DRAFT_CHARS = 186    # how much of the prompt box the pad shows: five lines
+
+
+def read_draft():
+    """What is typed or dictated in Claude's prompt box, for the pad to show.
+
+    Returns None when Claude is not in front with its prompt box in use, or
+    the box is empty; otherwise {"d": the start of the text, "dn": words}.
+    """
+    found = claude_window.prompt()
+    if not found or not found[0]:
+        return None
+    words = found[0].split()
+    shown = ascii_only(found[0]) or "(nothing this screen can show)"
+    if len(shown) > DRAFT_CHARS:
+        shown = shown[:DRAFT_CHARS].rstrip() + " ..."
+    return {"d": shown, "dn": len(words)}
 
 
 def play(sound):
@@ -836,10 +875,19 @@ def handle_line(line, current, view, send, queue):
         open_url("claude://code/continue?session=%s" % current["sessionId"])
         time.sleep(0.8)                  # let the app come forward first
         claude_window.press_key(claude_window.ESCAPE_KEY)
-    elif line == "J" and claude_window.prompt_waiting():
+    elif line in ("J", "X") and claude_window.prompt_waiting():
         # Claude is already in front with a prompt typed or dictated: send it.
-        log("jump key -> submit the waiting prompt")
+        log("jump key -> submit the waiting prompt" if line == "J"
+            else "SEND on the pad -> submit the waiting prompt")
         claude_window.press_return()
+    elif line == "C" and claude_window.prompt_waiting():
+        # CLEAR on the pad: select everything in the prompt box and delete it.
+        # Checked just above: the keyboard is in Claude's prompt box.
+        log("CLEAR on the pad -> empty the prompt box")
+        claude_window.press_key(claude_window.A_KEY, claude_window.COMMAND)
+        claude_window.press_key(claude_window.DELETE_KEY)
+    elif line in ("X", "C"):             # the box emptied or lost focus meanwhile
+        log("pad asked to", "send" if line == "X" else "clear", "but the prompt box is not in use")
     elif line in ("J", "T"):             # jump key, or a tap on the preview
         if view and view.get("attn"):
             log("jump -> a session that needs you")
@@ -912,12 +960,27 @@ def run(mode="usb"):
         now = time.time()
         touch_alive()
         view, current, queue = build_view(load_sessions(), now, pad_page)
-        payload = json.dumps({"v": view, "p": pending_request(now)}, separators=(",", ":"))
+        message = {"v": view, "p": pending_request(now)}
+        draft = read_draft()
+        if draft:
+            message.update(draft)
+        payload = json.dumps(message, separators=(",", ":"))
         try:
             if payload != last_sent or now - last_send_time > 2:
-                link.send(payload.encode())
-                if payload != last_sent and verbose:
-                    log("sent", payload)
+                if draft:
+                    # Over Bluetooth the typed text travels hidden ("dx").
+                    hide = getattr(link, "conceal", None)
+                    hidden = hide(draft["d"].encode()) if hide else None
+                    if hidden:
+                        del message["d"]
+                        message["dx"] = hidden
+                    link.send(json.dumps(message, separators=(",", ":")).encode())
+                    message["d"] = "(%d characters)" % len(draft["d"])
+                    message.pop("dx", None)
+                else:
+                    link.send(payload.encode())
+                if payload != last_sent and verbose:      # never the typed text
+                    log("sent", json.dumps(message, separators=(",", ":")))
                 last_sent, last_send_time = payload, now
 
             effect = watcher.effect(current, view, now)
