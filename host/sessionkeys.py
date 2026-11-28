@@ -812,13 +812,27 @@ claude_window = ClaudeWindow(fn_key)
 DRAFT_CHARS = 186    # how much of the prompt box the pad shows: five lines
 
 
+SUGGESTION = {"d": "Claude is suggesting your next message. USE IT puts it "
+                    "in the prompt box, so you can read it here before sending.",
+              "dn": -1}                  # -1 words tells the pad what this is
+blank_hint_reads = 0
+
+
 def read_draft():
     """What is typed or dictated in Claude's prompt box, for the pad to show.
 
     Returns None when Claude is not in front with its prompt box in use, or
     the box is empty; otherwise {"d": the start of the text, "dn": words}.
     """
+    global blank_hint_reads
     found = claude_window.prompt()
+    if found and not found[0] and not found[1]:
+        # An empty box with no grey hint: seen when the app is offering a
+        # suggested next message (its words are not readable from outside).
+        # Two reads in a row, so a hint that is only changing does not count.
+        blank_hint_reads += 1
+        return dict(SUGGESTION) if blank_hint_reads >= 2 else None
+    blank_hint_reads = 0
     if not found or not found[0]:
         return None
     words = found[0].split()
@@ -913,6 +927,13 @@ def handle_line(line, current, view, send, queue):
         log("CLEAR on the pad -> empty the prompt box")
         claude_window.press_key(claude_window.A_KEY, claude_window.COMMAND)
         claude_window.press_key(claude_window.DELETE_KEY)
+    elif line == "G":                    # USE IT on the pad: take the suggestion
+        found = claude_window.prompt()
+        if found and not found[0] and not found[1]:
+            log("USE IT on the pad -> Tab, to take the suggested message")
+            claude_window.press_key(claude_window.TAB_KEY)
+        else:
+            log("pad asked for the suggestion but none is on offer")
     elif line in ("X", "C"):             # the box emptied or lost focus meanwhile
         log("pad asked to", "send" if line == "X" else "clear", "but the prompt box is not in use")
     elif line in ("J", "T"):             # jump key, or a tap on the preview
