@@ -201,6 +201,12 @@ def bridge_python():
     chosen = os.environ.get("SESSIONKEYS_BLE_PYTHON")
     if chosen:
         return chosen
+    # Built by make_ble_app.sh: runs the same Python, but in a way that lets
+    # macOS ask for Bluetooth permission when the helper starts at login.
+    launcher = os.path.expanduser("~/.sessionkeys/SessionKeys Bluetooth.app"
+                                  "/Contents/MacOS/sessionkeys-bluetooth")
+    if os.access(launcher, os.X_OK):
+        return launcher
     venv = os.path.join(os.path.dirname(HERE), ".venv", "bin", "python3")
     return venv if os.path.exists(venv) else sys.executable
 
