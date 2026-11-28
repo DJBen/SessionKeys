@@ -722,6 +722,7 @@ runner_frame = -1
 last_talk_press = last_talk_release = -10.0
 tap_guard_until = 0.0
 handsfree_pending = False
+ending_tap = False       # the current press is the one that ended hands-free
 
 while True:
     now = time.monotonic()
@@ -767,7 +768,8 @@ while True:
         talk_down = change
         send("PTT1" if change else "PTT0")
         if change:
-            if handsfree:                       # this tap ends hands-free
+            ending_tap = handsfree              # this press only ends hands-free
+            if handsfree:
                 handsfree = False
                 tap_guard_until = now + 1.0     # and is not half of a double tap
             elif now - last_talk_press < 0.5 and now > tap_guard_until:
@@ -781,7 +783,8 @@ while True:
 
     # Show the TALK scene only once the gesture has settled: after a real
     # hold, or a moment after a double tap has started hands-free mode.
-    want_talk = (talk_down and now - last_talk_press > 0.35) or (
+    # The press that ends hands-free never brings the TALK scene back.
+    want_talk = (talk_down and not ending_tap and now - last_talk_press > 0.35) or (
         handsfree and not talk_down and now - last_talk_release > 0.3)
     if want_talk != talking:
         talking = want_talk
