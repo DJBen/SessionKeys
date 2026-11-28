@@ -694,6 +694,33 @@ class ClaudeWindow:
         finally:
             self.keys.cf.CFRelease(app)
 
+    def empty_box_notes(self):
+        """For --log-hints: how Claude's prompt box describes itself while it
+        is empty (its grey hint and any text shown inside it), to learn how a
+        suggested prompt appears. Returns None if the box holds typed text."""
+        found = self.prompt()
+        if found is None or found[0]:
+            return None
+        cf = self.keys.cf
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        app = self.keys.ax.AXUIElementCreateApplication(self.claude_pid)
+        box = self._attribute(app, "AXFocusedUIElement") if app else None
+        notes, stack = ["hint=%r" % found[1][:100]], [(box, 0)] if box else []
+        while stack and len(notes) < 12:
+            element, depth = stack.pop()
+            for name in ("AXValue", "AXTitle", "AXDescription", "AXHelp"):
+                words = self._text(self._attribute(element, name))
+                if depth and words and words.strip():
+                    notes.append("%s=%r" % (name[2:], words[:100]))
+            children = self._attribute(element, "AXChildren") if depth < 5 else None
+            if children:
+                for i in range(cf.CFArrayGetCount(children)):
+                    stack.append((cf.CFArrayGetValueAtIndex(children, i), depth + 1))
+        return "; ".join(notes)
+
     def prompt_waiting(self):
         """True when Claude is in front and its focused prompt box has text."""
         found = self.prompt()
@@ -931,6 +958,8 @@ def run(mode="usb"):
         "- link:", mode)
     fn_key.set(False)                        # start from a known released state
     pad_page = 0
+    log_hints = "--log-hints" in sys.argv
+    last_notes = None
 
     def send(message):
         link.send(json.dumps(message, separators=(",", ":")).encode())
@@ -962,6 +991,11 @@ def run(mode="usb"):
         view, current, queue = build_view(load_sessions(), now, pad_page)
         message = {"v": view, "p": pending_request(now)}
         draft = read_draft()
+        if log_hints and not draft:
+            notes = claude_window.empty_box_notes()
+            if notes and notes != last_notes:
+                last_notes = notes
+                log("empty prompt box:", notes)
         if draft:
             message.update(draft)
         payload = json.dumps(message, separators=(",", ":"))
