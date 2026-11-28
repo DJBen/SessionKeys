@@ -31,6 +31,16 @@
 # Memory is tight on this board: only the visible page holds its text, and
 # all key presses on the Mac are made by the helper, not by the pad.
 
+# Make room for this program's ~170 global names now, while memory is still
+# empty. Otherwise the table of names has to grow half-way through start-up,
+# needs one unbroken 1.8 KB block, and by then the screen objects have cut
+# the free memory into smaller pieces ("memory allocation failed").
+for _n in range(200):
+    globals()["_spare%d" % _n] = None
+for _n in range(200):
+    del globals()["_spare%d" % _n]
+del _n
+
 import gc
 import json
 import math
