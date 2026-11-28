@@ -164,6 +164,13 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(asyncio.run(main()))
+        code = asyncio.run(main())
     except (KeyboardInterrupt, BrokenPipeError):
+        code = 0
+    # The command-reader thread is still blocked on stdin; a normal exit would
+    # trip over it ("could not acquire lock ... at interpreter shutdown").
+    try:
+        sys.stdout.flush()
+    except Exception:
         pass
+    os._exit(code or 0)
