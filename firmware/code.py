@@ -108,7 +108,6 @@ AMBER = 0xFFA000
 GREY = 0x909090
 WHITE = 0xFFFFFF
 FONT = terminalio.FONT
-SPINNER = "|/-\\"
 
 
 def wrap(text, width, max_lines):
@@ -943,7 +942,7 @@ flash_colour = 0
 flash_until = 0.0
 last_heartbeat = 0.0
 beats = 0
-runner_frame = -1
+last_slow_pass = 0.0
 last_talk_press = last_talk_release = -10.0
 tap_guard_until = 0.0
 handsfree_pending = False
@@ -954,7 +953,6 @@ while True:
     dirty = False
 
     for message in read_messages():
-        gc.collect()
         last_message = now
         if message.get("fx") == "fail":
             # The Mac could not send a tapped answer.
@@ -1027,13 +1025,20 @@ while True:
         jump_flash_until = now + 0.25
         send("J")
 
-    tap = read_tap()
-    if tap:
-        print("tap", tap[0], tap[1])
-        dirty |= handle_tap(tap[0], tap[1])
+    # The touchscreen and the lights are looked after about 30 times a second.
+    # Doing both on every pass made each pass slow, and the sliding bar jerky.
+    slow_pass = now - last_slow_pass >= 0.03
+    if slow_pass:
+        last_slow_pass = now
+        tap = read_tap()
+        if tap:
+            print("tap", tap[0], tap[1])
+            dirty |= handle_tap(tap[0], tap[1])
 
     # Lights.
-    if now < flash_until and not talk_down:
+    if not slow_pass:
+        pass
+    elif now < flash_until and not talk_down:
         level = 1.0 if int((flash_until - now) * 5) % 2 == 0 else 0.05
         pixels[TALK_PIXEL] = pixels[JUMP_PIXEL] = scaled(flash_colour, level)
     else:
@@ -1053,28 +1058,34 @@ while True:
             pixels[JUMP_PIXEL] = scaled(AMBER, light_level("blink", now))
         else:
             pixels[JUMP_PIXEL] = scaled(status_colour, light_level(status_effect, now))
-    pixels.show()
+    if slow_pass:
+        pixels.show()
 
-    # Motion while Claude works or you talk: a light sweeps under the band,
-    # and the band's words get a spinner and growing dots.
+    # Motion while Claude works or you talk: a light glides under the band,
+    # and the band's words get growing dots.
     if not runner.hidden and ask.hidden:
-        frame = int(now * (24 if scene == "talk" else 14))
-        if frame != runner_frame:
-            runner_frame = frame
-            span = 480 - 72
-            position = (frame * 12) % (2 * span)
-            runner.x = position if position < span else 2 * span - position
+        # The bar's place follows the clock, not a step counter, so it moves
+        # a little on every pass and slows gently at each end.
+        # (Whole milliseconds are used because the seconds clock gets coarse
+        # after the pad has been on for some hours.)
+        lap = 2300 if scene == "talk" else 3700          # milliseconds there and back
+        position = int(204 * (1 - math.cos(supervisor.ticks_ms() % lap * 6.2832 / lap)))
+        if position != runner.x:
+            runner.x = position
             dirty = True
         if page == NOW:
-            frame = int(now * 4)
+            # Only the dots change. (A spinner in front of the words meant
+            # redrawing the whole line four times a second, and each redraw
+            # held the sliding bar still for a moment.)
+            frame = int(now * 2)
             if frame != live_frame:
                 live_frame = frame
-                dots = "." * (frame // 2 % 4)
+                dots = "." * (frame % 4)
                 if scene == "talk":
                     band_text.text = "LISTENING" + dots
                 else:
                     words = (current_view() or {}).get("ph", "") or "Working"
-                    band_text.text = ("%s %s%s" % (SPINNER[frame % 4], words, dots))[:30]
+                    band_text.text = (words[:27] + dots)
                 dirty = True
 
     if dirty:
@@ -1095,4 +1106,4 @@ while True:
             print("free memory:", gc.mem_free(), " battery:", batt_percent, "%")
             if paint_battery():
                 display.refresh()
-    time.sleep(0.005)
+    time.sleep(0.001)
