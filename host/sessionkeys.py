@@ -708,14 +708,22 @@ class ClaudeWindow:
         cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
         app = self.keys.ax.AXUIElementCreateApplication(self.claude_pid)
         box = self._attribute(app, "AXFocusedUIElement") if app else None
-        notes, stack = ["hint=%r" % found[1][:100]], [(box, 0)] if box else []
-        while stack and len(notes) < 12:
+        # Look around the box as well as inside it: start three levels up.
+        top = box
+        for _ in range(3):
+            top = (self._attribute(top, "AXParent") if top else None) or top
+        notes, stack = ["hint=%r" % found[1][:100]], [(top, 0)] if top else []
+        seen = 0
+        while stack and len(notes) < 14 and seen < 300:
             element, depth = stack.pop()
+            seen += 1
+            role = self._text(self._attribute(element, "AXRole")) or "?"
             for name in ("AXValue", "AXTitle", "AXDescription", "AXHelp"):
                 words = self._text(self._attribute(element, name))
-                if depth and words and words.strip():
-                    notes.append("%s=%r" % (name[2:], words[:100]))
-            children = self._attribute(element, "AXChildren") if depth < 5 else None
+                if words and words.strip() and words.strip() != "Prompt":
+                    # Only the first few letters and the length are kept.
+                    notes.append("%s.%s=%r(%d)" % (role[2:], name[2:], words.strip()[:24], len(words.strip())))
+            children = self._attribute(element, "AXChildren") if depth < 8 else None
             if children:
                 for i in range(cf.CFArrayGetCount(children)):
                     stack.append((cf.CFArrayGetValueAtIndex(children, i), depth + 1))
