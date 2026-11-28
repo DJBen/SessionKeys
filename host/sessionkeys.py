@@ -669,6 +669,53 @@ class ClaudeWindow:
         finally:
             self.keys.cf.CFRelease(app)
 
+    # Labels this helper will never press as a button, whatever a session
+    # offers: permission decisions stay on the pad's own APPROVE / DENY flow.
+    NEVER_PRESS = {"allow", "allow once", "always allow", "allow for this session",
+                   "approve", "deny", "yes", "ok"}
+
+    def press_button(self, label):
+        """Press the button with this label in Claude's front window.
+
+        Returns True if such a button was found and pressed. Used for the
+        answer buttons the app shows at the end of a turn.
+        """
+        if not self.ready or not self.keys.allowed() or label.lower() in self.NEVER_PRESS:
+            return False
+        pid = self.front_pid()
+        if pid is None:
+            return False
+        cf, ax = self.keys.cf, self.keys.ax
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        ax.AXUIElementPerformAction.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        app = ax.AXUIElementCreateApplication(pid)
+        if not app:
+            return False
+        start = self._attribute(app, "AXFocusedWindow") or app
+        wanted = label.lower()
+        match, stack, visited, deadline = None, [start], 0, time.time() + 2
+        while stack and visited < 8000 and time.time() < deadline:
+            element = stack.pop()
+            visited += 1
+            if self._text(self._attribute(element, "AXRole")) == "AXButton":
+                name = (self._text(self._attribute(element, "AXTitle"))
+                        or self._text(self._attribute(element, "AXDescription")) or "")
+                if ascii_only(name)[:24].lower() == wanted:
+                    match = element          # keep the last one: the newest turn
+            children = self._attribute(element, "AXChildren")
+            if children:
+                for i in range(cf.CFArrayGetCount(children) - 1, -1, -1):
+                    stack.append(cf.CFArrayGetValueAtIndex(children, i))
+        if not match:
+            return False
+        action = self._cfstr("AXPress")
+        error = ax.AXUIElementPerformAction(match, action)
+        cf.CFRelease(action)
+        return error == 0
+
     def prompt_focused(self):
         """True when Claude is in front with its prompt box focused (empty or not)."""
         if not self.ready or not self.keys.allowed():
@@ -773,11 +820,17 @@ def handle_line(line, current, view, send, queue):
         if index < len(replies):
             open_url("claude://code/continue?session=%s" % current["sessionId"])
             time.sleep(0.8)              # let the app come forward first
-            if not claude_window.prompt_focused():
-                log("quick reply skipped: Claude's prompt box is not focused")
+            if claude_window.press_button(replies[index]):
+                # The app's own answer button: works even with a draft in
+                # the prompt box, and leaves that draft alone.
+                log("answer button pressed:", replies[index])
+            elif not claude_window.prompt_focused():
+                log("quick reply not sent: Claude's prompt box is not focused")
+                send({"fx": "fail"})
             elif claude_window.prompt_waiting():
                 # Never add to, or send, something already typed in the box.
-                log("quick reply skipped: the prompt box already has text")
+                log("quick reply not sent: the prompt box already has text")
+                send({"fx": "fail"})
             else:
                 log("quick reply sent:", replies[index])
                 claude_window.type_text(replies[index])

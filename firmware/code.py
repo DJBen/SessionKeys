@@ -313,6 +313,8 @@ talk_down = False        # the talk key is physically held
 talking = False          # the pink TALK scene is showing
 handsfree = False        # a double tap started hands-free dictation
 live_frame = -1
+reply_lock_until = 0.0   # ignore repeat taps on an answer button until then
+note_until = 0.0         # a temporary message is showing in the band until then
 
 
 def current_view():
@@ -672,7 +674,7 @@ def read_tap():
 
 def handle_tap(x, y):
     """Act on a tap. Returns True if the screen needs redrawing."""
-    global request_id, reply_count
+    global request_id, reply_lock_until, note_until
     if not ask.hidden:
         if option_count:
             for index in range(option_count):
@@ -707,14 +709,14 @@ def handle_tap(x, y):
             return False
         for index in range(reply_count):
             if inside(REPLY_BOXES[index], x, y):
+                if time.monotonic() < reply_lock_until:
+                    return False     # one tap, one answer: ignore repeats
+                reply_lock_until = time.monotonic() + 4
                 send("R %d" % index)
-                # One tap, one answer: hide the buttons until the next turn
-                # ends, so a repeated tap cannot send it again.
-                chosen = reply_buttons[index][1].text.replace("\n", " ")
-                for button, caption in reply_buttons:
-                    button.hidden = caption.hidden = True
-                reply_count = 0
-                zone_line.text = ("Sent: " + chosen)[:38]
+                # The buttons stay until the Mac confirms by starting a new
+                # turn; if it could not send, it says so and they still work.
+                band_text.text = "SENDING ANSWER..."
+                note_until = time.monotonic() + 4
                 return True
         send("T")       # a tap only opens the session; it never submits
     elif page == QUEUE:
@@ -742,12 +744,25 @@ while True:
     for message in read_messages():
         gc.collect()
         last_message = now
-        if "fx" in message:
+        if message.get("fx") == "fail":
+            # The Mac could not send a tapped answer.
+            flash_colour = 0xFF2020
+            flash_until = now + 1.2
+            band_text.text = "NOT SENT - CLEAR THE BOX"
+            note_until = now + 4
+            reply_lock_until = 0.0
+            dirty = True
+        elif "fx" in message:
             flash_colour = AMBER if message["fx"] == "needs" else 0x00FF00
             flash_until = now + 1.8
         if "v" in message:
             dirty |= show_view(message.get("v"))
             dirty |= show_request(message.get("p"))
+
+    if note_until and now > note_until:      # a temporary band message expires
+        note_until = 0.0
+        paint_band()
+        dirty = True
 
     online = now - last_message < HOST_TIMEOUT
     if online != connected:
