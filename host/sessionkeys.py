@@ -840,7 +840,29 @@ class Watcher:
         return result
 
 
+SEND_AFTER_TALK = 6          # seconds a send pressed after dictating stays wanted
+last_talk_up = 0.0
+send_when_text_until = 0.0
+
+
+def send_dictation_when_ready(draft, now):
+    """Carry out a send that was pressed before the dictated words arrived."""
+    global send_when_text_until
+    if not send_when_text_until:
+        return
+    if draft:
+        send_when_text_until = 0.0
+        time.sleep(0.25)                 # let the dictation app finish typing
+        if claude_window.prompt_waiting():
+            log("the dictated words arrived -> submit")
+            claude_window.press_return()
+    elif now > send_when_text_until:
+        send_when_text_until = 0.0
+        log("no dictated words arrived; nothing sent")
+
+
 def handle_line(line, current, view, send, queue):
+    global last_talk_up, send_when_text_until
     if line[:2] == "E ":                             # the pad restarted after an error
         log("the pad restarted itself after an error:", line[2:])
     elif line[:2] == "Q " and line[2:].isdigit():      # a row on the queue page
@@ -886,6 +908,11 @@ def handle_line(line, current, view, send, queue):
         log("CLEAR on the pad -> empty the prompt box")
         claude_window.press_key(claude_window.A_KEY, claude_window.COMMAND)
         claude_window.press_key(claude_window.DELETE_KEY)
+    elif line == "J" and time.time() - last_talk_up < SEND_AFTER_TALK and claude_window.prompt_focused():
+        # Pressed right after dictating, before the words have landed in the
+        # box: remember it, and send as soon as they do (see run()).
+        send_when_text_until = time.time() + SEND_AFTER_TALK
+        log("jump key -> will submit when the dictated words arrive")
     elif line in ("X", "C"):             # the box emptied or lost focus meanwhile
         log("pad asked to", "send" if line == "X" else "clear", "but the prompt box is not in use")
     elif line in ("J", "T"):             # jump key, or a tap on the preview
@@ -914,6 +941,7 @@ def handle_line(line, current, view, send, queue):
         elif down:
             log("talk key down -> Fn")
         else:
+            last_talk_up = time.time()
             log("talk key up")
 
 
@@ -962,6 +990,7 @@ def run(mode="usb"):
         view, current, queue = build_view(load_sessions(), now, pad_page)
         message = {"v": view, "p": pending_request(now)}
         draft = read_draft()
+        send_dictation_when_ready(draft, now)
         if draft:
             message.update(draft)
         payload = json.dumps(message, separators=(",", ":"))

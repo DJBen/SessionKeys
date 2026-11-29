@@ -54,7 +54,7 @@ import time
 import adafruit_tsc2007
 import analogio
 import board
-import digitalio
+import keypad
 import displayio
 import neopixel
 import supervisor
@@ -779,41 +779,56 @@ pixels = neopixel.NeoPixel(PIXEL_PIN, 2, brightness=0.35, auto_write=False)
 
 
 class Key:
-    """A key switch with debouncing.
+    """One of the two key switches.
 
-    Mechanical switches chatter for a few milliseconds when they move, and a
-    held key can flicker open for an instant. A press counts once it has been
-    steady for PRESS_TIME; a release must stay steady for the longer
-    RELEASE_TIME, so a held key is never reported as let go by a flicker.
+    The board itself watches the keys in the background (the keypad module)
+    and queues every press and release, so a quick tap is never missed while
+    the program is busy redrawing the screen. A held key can flicker open for
+    an instant, so a release only counts once it has lasted RELEASE_TIME.
     """
 
-    PRESS_TIME = 0.02
     RELEASE_TIME = 0.06
+    scanner = None
+    keys = []
 
-    def __init__(self, pin):
-        self.io = digitalio.DigitalInOut(pin)
-        self.io.switch_to_input(pull=digitalio.Pull.UP)
+    def __init__(self, number):
+        self.number = number
         self.down = False
-        self.changed_at = None
+        self.waiting = []           # True for a press, False for a release
+        self.release_at = None
+        Key.keys.append(self)
+
+    @classmethod
+    def collect(cls):
+        event = cls.scanner.events.get()
+        while event:
+            cls.keys[event.key_number].waiting.append(event.pressed)
+            event = cls.scanner.events.get()
 
     def update(self, now):
         """Return True on press, False on release, None if nothing changed."""
-        raw = not self.io.value
-        if raw == self.down:
-            self.changed_at = None
+        Key.collect()
+        if self.waiting:
+            if self.waiting.pop(0):
+                if self.release_at is not None:     # only a flicker: still held
+                    self.release_at = None
+                elif not self.down:
+                    self.down = True
+                    return True
+            elif self.down:
+                self.release_at = now
             return None
-        if self.changed_at is None:
-            self.changed_at = now
-        needed = self.PRESS_TIME if raw else self.RELEASE_TIME
-        if now - self.changed_at < needed:
-            return None
-        self.down = raw
-        self.changed_at = None
-        return raw
+        if self.release_at is not None and now - self.release_at >= self.RELEASE_TIME:
+            self.release_at = None
+            self.down = False
+            return False
+        return None
 
 
-talk_key = Key(TALK_PIN)
-jump_key = Key(JUMP_PIN)
+Key.scanner = keypad.Keys((TALK_PIN, JUMP_PIN), value_when_pressed=False, pull=True,
+                          interval=0.02)
+talk_key = Key(0)
+jump_key = Key(1)
 jump_flash_until = 0.0
 
 try:
