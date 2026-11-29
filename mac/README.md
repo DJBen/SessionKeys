@@ -53,8 +53,8 @@ swift Tools/make_icon.swift SessionKeys/Resources/Assets.xcassets/AppIcon.appico
 
 ## Notes
 
-- The app and the Python helper must not run together: both would talk to
-  the pad. The app notices the helper and offers to stop it.
+- The app and the Python helper in `host/` must not run together: both would
+  talk to the pad. Run one or the other.
 - The Accessibility step uses [Permiso](https://github.com/zats/permiso). That
   repository has no licence file; ask its author before distributing the app.
 - The app never edits `~/.claude/settings.json`. Settings has a button that

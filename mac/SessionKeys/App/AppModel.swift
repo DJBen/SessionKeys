@@ -16,7 +16,6 @@ final class AppModel {
     var paired = PadKey.load() != nil
     var padDrive = false                // the pad's USB drive is mounted
     var launchAtLogin = SMAppService.mainApp.status == .enabled
-    var oldHelper = false               // the earlier Python helper is still running
     var linkMode = Preferences.linkMode {
         didSet { Preferences.linkMode = linkMode }
     }
@@ -29,7 +28,6 @@ final class AppModel {
     @ObservationIgnored private var probe: CBCentralManager?
 
     static let padVolume = "/Volumes/CIRCUITPY"
-    static let oldHelperLabel = "com.sessionkeys.helper"
 
     private init() {
         engine.onStatus = { [weak self] status in
@@ -44,14 +42,12 @@ final class AppModel {
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        if !oldHelper { engine.start() }
+        engine.start()
     }
 
     func stop() {
         engine.stop()
     }
-
-    private var ticks = 0
 
     private func refresh() {
         let allowed = FnKey.allowed
@@ -65,8 +61,6 @@ final class AppModel {
         if drive != padDrive { padDrive = drive }
         let hasKey = PadKey.load() != nil
         if hasKey != paired { paired = hasKey }
-        if ticks % 5 == 0 { checkOldHelper() }
-        ticks += 1
     }
 
     // MARK: Permissions
@@ -186,42 +180,6 @@ final class AppModel {
     func copyHookSnippet() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(hookSnippet, forType: .string)
-    }
-
-    // MARK: The earlier Python helper
-
-    private func launchctl(_ arguments: [String]) -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus
-        } catch {
-            return -1
-        }
-    }
-
-    private func checkOldHelper() {
-        let running = launchctl(["print", "gui/\(getuid())/\(Self.oldHelperLabel)"]) == 0
-        if running != oldHelper {
-            oldHelper = running
-            if running {
-                engine.stop()           // two programs must not talk to one pad
-            } else {
-                engine.start()
-            }
-        }
-    }
-
-    /// Stop the Python helper for this login session. Its start-up file is
-    /// left in place; removing it is the user's call.
-    func stopOldHelper() {
-        _ = launchctl(["bootout", "gui/\(getuid())/\(Self.oldHelperLabel)"])
-        checkOldHelper()
     }
 }
 

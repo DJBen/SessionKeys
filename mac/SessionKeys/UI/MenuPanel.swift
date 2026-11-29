@@ -10,9 +10,7 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: DS.Space.m) {
             header
             session
-            if model.oldHelper {
-                notice("The older helper is running", action: "Stop It") { model.stopOldHelper() }
-            } else if !model.accessibility {
+            if !model.accessibility {
                 notice("Accessibility is off", action: "Allow") { model.grantAccessibility() }
             }
             Divider()
