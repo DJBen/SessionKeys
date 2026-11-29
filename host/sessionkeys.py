@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -750,6 +751,51 @@ class ClaudeWindow:
         """True when Claude is in front with its prompt box focused (empty or not)."""
         return self.prompt() is not None
 
+    def focus_prompt(self, wait=3.0):
+        """Put the keyboard in Claude's prompt box, once Claude is in front.
+
+        Called after Claude was asked to come forward, so that talking or
+        typing straight away lands in the box. Returns True if the box has
+        the keyboard afterwards. Only focus moves: nothing is typed or sent.
+        """
+        if not self.ready or not self.keys.allowed():
+            return False
+        deadline = time.time() + wait
+        pid = self.front_pid()
+        while pid is None and time.time() < deadline:
+            time.sleep(0.1)
+            pid = self.front_pid()
+        if pid is None:
+            return False
+        time.sleep(0.4)                  # let the session's page settle
+        if self.prompt() is not None:
+            return True
+        cf, ax = self.keys.cf, self.keys.ax
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        app = ax.AXUIElementCreateApplication(pid)
+        if not app:
+            return False
+        stack, visited, deadline = [self._attribute(app, "AXFocusedWindow") or app], 0, time.time() + 2
+        while stack and visited < 8000 and time.time() < deadline:
+            element = stack.pop()
+            visited += 1
+            if (self._text(self._attribute(element, "AXRole")) == "AXTextArea"
+                    and self._text(self._attribute(element, "AXDescription")) == "Prompt"):
+                key = self._cfstr("AXFocused")
+                true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+                ax.AXUIElementSetAttributeValue(element, key, true)
+                cf.CFRelease(key)
+                time.sleep(0.15)
+                return self.prompt() is not None
+            children = self._attribute(element, "AXChildren")
+            if children:
+                for i in range(cf.CFArrayGetCount(children) - 1, -1, -1):
+                    stack.append(cf.CFArrayGetValueAtIndex(children, i))
+        return False
+
     def type_text(self, text):
         """Type text as if from the keyboard, a few characters per event."""
         cg = self.keys.cg
@@ -840,6 +886,18 @@ class Watcher:
         return result
 
 
+def focus_prompt_soon():
+    """After a jump: put the keyboard in Claude's prompt box, without holding
+    up the pad (the talk key may be pressed straight after the jump key)."""
+    def work():
+        try:
+            if not claude_window.focus_prompt():
+                log("jump: could not put the keyboard in Claude's prompt box")
+        except Exception as error:       # never let this stop the helper
+            log("jump: focusing the prompt box failed:", error)
+    threading.Thread(target=work, daemon=True).start()
+
+
 SEND_AFTER_TALK = 6          # seconds a send pressed after dictating stays wanted
 last_talk_up = 0.0
 send_when_text_until = 0.0
@@ -919,9 +977,11 @@ def handle_line(line, current, view, send, queue):
         if view and view.get("attn"):
             log("jump -> a session that needs you")
             open_url("claude://code/needs-input")
+            focus_prompt_soon()
         elif current:
             log("jump ->", current.get("title"))
             open_url("claude://code/continue?session=%s" % current["sessionId"])
+            focus_prompt_soon()
     elif line[:2] in ("A ", "D "):       # approve / deny from the touchscreen
         allow = line[0] == "A"
         log("pad", "APPROVED" if allow else "DENIED", "request", line[2:])
