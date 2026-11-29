@@ -50,6 +50,8 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
     private var stopped = true
     private var searching = false
     private var lastTrouble = ""
+    private var hungUpBecause: String?
+    private var signal: [Int] = []          // recent signal strength readings, in dBm
 
     // Touched only on the engine's thread.
     private var channel: SecureChannel?
@@ -240,7 +242,10 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
         let token = writeToken
         peripheral.writeValue(pieces.removeFirst(), for: toPad, type: .withResponse)
         queue.asyncAfter(deadline: .now() + Self.writeSeconds) {
-            if self.writing && self.writeToken == token { self.hangUp() }
+            if self.writing && self.writeToken == token {
+                self.hungUpBecause = "the pad did not acknowledge a packet in \(Int(Self.writeSeconds)) s"
+                self.hangUp()
+            }
         }
     }
 
@@ -278,6 +283,8 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
         pieces = []
         writing = false
         writeToken += 1
+        hungUpBecause = nil
+        signal = []
         joiner.clear()
     }
 
@@ -332,7 +339,20 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        if peripheral === self.peripheral { dropped("the pad went away") }
+        guard peripheral === self.peripheral else { return }
+        // Say who hung up, and why: it is the only clue when a link keeps dropping.
+        let reason: String
+        if let mine = hungUpBecause {
+            reason = "this Mac hung up: " + mine
+        } else if let error = error as NSError? {
+            let strength = signal.isEmpty ? "unknown" : signal.map(String.init).joined(separator: " ")
+            reason = "the pad went away (\(error.domain) \(error.code): \(error.localizedDescription)"
+                + " Signal before the drop: \(strength) dBm)"
+        } else {
+            reason = "the pad went away"
+        }
+        hungUpBecause = nil
+        dropped(reason)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -363,6 +383,21 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
             return
         }
         emit(.up("\(peripheral.name ?? "pad"), \(packetSize(peripheral)) bytes per packet"))
+        measureSignal(peripheral)
+    }
+
+    /// Read the signal strength every two seconds while connected, and keep
+    /// the last few readings: they tell a weak radio link from a fault.
+    private func measureSignal(_ peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral, toPad != nil else { return }
+        peripheral.readRSSI()
+        queue.asyncAfter(deadline: .now() + 2) { self.measureSignal(peripheral) }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === self.peripheral, error == nil else { return }
+        signal.append(RSSI.intValue)
+        if signal.count > 6 { signal.removeFirst() }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -371,7 +406,8 @@ final class BleTransport: NSObject, Transport, CBCentralManagerDelegate, CBPerip
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        if error != nil {
+        if let error {
+            hungUpBecause = "a packet was refused (\(error.localizedDescription))"
             hangUp()
             return
         }
