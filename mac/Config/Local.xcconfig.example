@@ -1,0 +1,3 @@
+// Your Apple developer team, so the app keeps one identity between builds.
+DEVELOPMENT_TEAM = XXXXXXXXXX
+CODE_SIGN_IDENTITY = Apple Development

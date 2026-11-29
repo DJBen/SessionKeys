@@ -1,0 +1,7 @@
+// Signing is kept out of the repository. Copy Local.xcconfig.example to
+// Local.xcconfig and put your own team in it; without it the app is signed
+// "to run locally", and macOS forgets its Accessibility permission after
+// every rebuild.
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_IDENTITY = -
+#include? "Local.xcconfig"

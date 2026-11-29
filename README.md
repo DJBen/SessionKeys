@@ -11,7 +11,9 @@ key sends it too.
   seated on a 3.5" TFT FeatherWing V2, with two NeoKey CHOC breakouts
   (lights on A0, keys on D11 and D12). Copy `boot.py`, `code.py` and
   `padlink.py` to the `CIRCUITPY` drive.
-- `host/` runs on the Mac. `sessionkeys.py` is the helper that reads session
+- `mac/` is the menu bar app for the Mac (Swift). It replaces the Python
+  helper below; see `mac/README.md`.
+- `host/` is the earlier Python helper for the Mac. `sessionkeys.py` is the helper that reads session
   state and talks to the pad over USB serial or Bluetooth (`--auto` picks
   whichever is available). `permission_hook.py` is an optional Claude Code
   PermissionRequest hook.
