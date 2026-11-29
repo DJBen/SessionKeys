@@ -3,11 +3,9 @@
 The menu bar app that connects the SessionKeys pad to the Claude desktop app.
 It replaces the Python helper in `host/`: same behaviour, no Python needed.
 
-**Status: first version.** Checked so far: it builds, its tests pass, what it
-sends to the pad is identical to the Python helper's on every page, and it
-held a USB link to the real pad. Not yet tried on the real pad: the talk key
-and prompt box (they need the Accessibility permission, which only you can
-grant), Bluetooth, pairing, the approval hook and opening at login.
+**Status: version 0.1.0.** In daily use with the real pad over USB and
+Bluetooth: set-up, pairing, the talk key and the jump key all work. Not yet
+tried on the real pad: the approval hook and opening at login.
 
 ## What it does
 
