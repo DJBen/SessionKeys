@@ -51,6 +51,14 @@ swift Tools/make_icon.swift SessionKeys/Resources/Assets.xcassets/AppIcon.appico
 - `SessionKeys/App` - start-up, windows, and the model the screens observe.
 - `SessionKeysTests` - checks the engine against values printed by the Python code.
 
+## Releasing
+
+`scripts/release-macos.sh 0.1.0` builds a universal app, signs it with the
+Developer ID certificate, notarises it and leaves a disk image in `dist/`.
+Add `--publish-github` to tag the commit and publish a GitHub release with
+the notes in `mac/ReleaseNotes/<version>.md`. It needs an App Store Connect
+API key in `.env` (see `.env.template`) and `create-dmg`.
+
 ## Notes
 
 - The app and the Python helper in `host/` must not run together: both would
