@@ -951,6 +951,41 @@ def handle_tap(x, y):
     return False
 
 
+# ---- Screen light -----------------------------------------------------------
+# The screen's backlight uses far more battery than everything else together.
+# On battery it dims after DIM_AFTER seconds without a key press or a tap, and
+# goes dark after OFF_AFTER. Any key or a tap brings it back, and so does a new
+# question from Claude. The key lights keep showing the status throughout.
+#
+# This needs one wire soldered from the screen board's LITE pad to a free pin,
+# and that pin's name in settings.toml, for example:
+#     SESSIONKEYS_BACKLIGHT = "A1"
+# Without that line the screen simply stays on, as before.
+DIM_AFTER = 30
+OFF_AFTER = 300
+DIM_LEVEL = 0.12
+BRIGHT, DIM, DARK = 2, 1, 0
+backlight = None
+_pin = os.getenv("SESSIONKEYS_BACKLIGHT")
+if _pin:
+    try:
+        import pwmio
+        backlight = pwmio.PWMOut(getattr(board, _pin), frequency=1000, duty_cycle=65535)
+    except Exception as error:
+        print("no backlight control:", error)
+del _pin
+screen = BRIGHT
+last_use = time.monotonic()
+stale = False            # the picture changed while the screen was dark
+
+
+def set_screen(level):
+    global screen
+    if level != screen:
+        screen = level
+        backlight.duty_cycle = (0, int(65535 * DIM_LEVEL), 65535)[level]
+
+
 # ---- Main loop --------------------------------------------------------------
 last_message = -HOST_TIMEOUT
 flash_colour = 0
@@ -966,6 +1001,9 @@ ending_tap = False       # the current press is the one that ended hands-free
 while True:
     now = time.monotonic()
     dirty = False
+    used = False             # something happened that should light the screen
+    was_dark = screen == DARK
+    had_request, had_attention = request_id, attention
 
     for message in read_messages():
         last_message = now
@@ -988,6 +1026,9 @@ while True:
             else:
                 dirty |= show_draft(message.get("d", ""), message.get("dn", 0))
 
+    if (request_id and request_id != had_request) or (attention and not had_attention):
+        used = True          # Claude needs you: light up so it can be read
+
     if note_until and now > note_until:      # a temporary band message expires
         note_until = 0.0
         paint_band()
@@ -1008,6 +1049,7 @@ while True:
     # of a quick double tap, so the screen follows a moment later, below.
     change = talk_key.update(now)
     if change is not None:
+        used = True
         talk_down = change
         send("PTT1" if change else "PTT0")
         if change:
@@ -1037,8 +1079,10 @@ while True:
         dirty = True
 
     if jump_key.update(now):
+        used = True
         jump_flash_until = now + 0.25
-        send("J")
+        if not was_dark:     # on a dark screen the press only wakes it
+            send("J")
 
     # The touchscreen and the lights are looked after about 30 times a second.
     # Doing both on every pass made each pass slow, and the sliding bar jerky.
@@ -1048,7 +1092,9 @@ while True:
         tap = read_tap()
         if tap:
             print("tap", tap[0], tap[1])
-            dirty |= handle_tap(tap[0], tap[1])
+            used = True
+            if not was_dark:     # nobody can aim at a dark screen: just wake
+                dirty |= handle_tap(tap[0], tap[1])
 
     # Lights.
     if not slow_pass:
@@ -1081,7 +1127,18 @@ while True:
 
     # Motion while Claude works or you talk: a light glides under the band,
     # and the band's words get growing dots.
-    if not runner.hidden and ask.hidden:
+    if used or talk_down or handsfree:
+        last_use = now
+    if backlight:
+        quiet = now - last_use
+        if supervisor.runtime.usb_connected or quiet < DIM_AFTER:
+            set_screen(BRIGHT)
+        else:
+            set_screen(DIM if quiet < OFF_AFTER else DARK)
+
+    if screen == DARK:
+        pass                 # nothing moves on a dark screen
+    elif not runner.hidden and ask.hidden:
         # The bar's place follows the clock, not a step counter, so it moves
         # a little on every pass and slows gently at each end.
         # (Whole milliseconds are used because the seconds clock gets coarse
@@ -1106,7 +1163,10 @@ while True:
                     band_text.text = (words[:27] + dots)
                 dirty = True
 
-    if dirty:
+    if screen == DARK:
+        stale |= dirty       # draw it when the screen comes back
+    elif dirty or stale:
+        stale = False
         display.refresh()
 
     # A heartbeat lets the Mac helper notice a dead link and reconnect. Over
@@ -1123,5 +1183,8 @@ while True:
         if beats % 15 == 0:          # every 30 s, for the USB console
             print("free memory:", gc.mem_free(), " battery:", batt_percent, "%")
             if paint_battery():
-                display.refresh()
-    time.sleep(0.001)
+                if screen == DARK:
+                    stale = True
+                else:
+                    display.refresh()
+    time.sleep(0.01 if screen == DARK else 0.001)
