@@ -28,5 +28,11 @@
 	<string>SessionKeys talks to your pad over Bluetooth when it is not plugged in.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string></string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/DJBen/SessionKeys/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>jFuJRoY5FukEDjnJ+6LLbk13MRI/7OVy1zV8hjTuF5A=</string>
 </dict>
 </plist>

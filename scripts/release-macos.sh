@@ -112,6 +112,7 @@ DMG_PATH="$DIST_DIR/$DMG_NAME"
 CHECKSUM_PATH="$DMG_PATH.sha256"
 ARCHIVE_PATH="$BUILD_DIR/SessionKeys.xcarchive"
 NOTARY_RESULT="$BUILD_DIR/notary-result.json"
+APPCAST_PATH="$DIST_DIR/appcast.xml"
 
 mkdir -p "$DIST_DIR"
 if [[ -e "$DMG_PATH" || -e "$CHECKSUM_PATH" ]]; then
@@ -157,6 +158,23 @@ if [[ "$BUILT_VERSION" != "$VERSION" ]]; then
     echo "Error: the app reports version $BUILT_VERSION, expected $VERSION" >&2
     exit 1
 fi
+
+# Sparkle (the updater) arrives with helper programs inside it that are not
+# signed by us. Apple's notary refuses those, so each is signed again with
+# the Developer ID, from the inside out, and then the app around them.
+SPARKLE="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+if [[ ! -d "$SPARKLE" ]]; then
+    echo "Error: the app holds no Sparkle.framework" >&2
+    exit 1
+fi
+resign() { codesign --force --sign "$DEVELOPER_ID_IDENTITY" --options runtime --timestamp "$@"; }
+resign "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
+resign --preserve-metadata=entitlements "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
+resign "$SPARKLE/Versions/B/Autoupdate"
+resign "$SPARKLE/Versions/B/Updater.app"
+resign "$SPARKLE"
+resign --preserve-metadata=identifier,entitlements,requirements,flags "$APP_PATH"
+
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 codesign --verify --strict \
     -R "=anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\" and identifier \"com.sessionkeys.SessionKeys\"" \
@@ -195,6 +213,53 @@ spctl --assess --verbose=2 --type open --context context:primary-signature "$DMG
 SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
 printf '%s  %s\n' "$SHA256" "$DMG_NAME" >"$CHECKSUM_PATH"
 
+# The update feed. Installed copies read appcast.xml from the newest GitHub
+# release and only accept a download whose signature matches the public key
+# in the app (SUPublicEDKey). The private key is in this Mac's login
+# Keychain (Sparkle's default "ed25519" entry), or in SPARKLE_SIGNING_KEY.
+# This is done after stapling, because stapling changes the file.
+SIGN_UPDATE="$BUILD_DIR/derived/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update"
+if [[ ! -x "$SIGN_UPDATE" ]]; then
+    echo "Error: Sparkle's sign_update tool was not found at $SIGN_UPDATE" >&2
+    exit 1
+fi
+if [[ -n "${SPARKLE_SIGNING_KEY:-}" ]]; then
+    SPARKLE_KEY_FILE="$BUILD_DIR/sparkle_ed25519"
+    printf '%s' "$SPARKLE_SIGNING_KEY" >"$SPARKLE_KEY_FILE"
+    chmod 600 "$SPARKLE_KEY_FILE"
+    SPARKLE_SIGNATURE="$("$SIGN_UPDATE" --ed-key-file "$SPARKLE_KEY_FILE" "$DMG_PATH")"
+    rm -f "$SPARKLE_KEY_FILE"
+else
+    SPARKLE_SIGNATURE="$("$SIGN_UPDATE" "$DMG_PATH")"
+fi
+ED_SIGNATURE="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' <<<"$SPARKLE_SIGNATURE")"
+ED_LENGTH="$(sed -n 's/.*length="\([^"]*\)".*/\1/p' <<<"$SPARKLE_SIGNATURE")"
+if [[ -z "$ED_SIGNATURE" || -z "$ED_LENGTH" ]]; then
+    echo "Error: Sparkle did not return a valid update signature." >&2
+    exit 1
+fi
+MINIMUM_SYSTEM="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo 26.0)"
+cat >"$APPCAST_PATH" <<APPCAST_EOF
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>SessionKeys Updates</title>
+    <language>en</language>
+    <item>
+      <title>SessionKeys ${VERSION}</title>
+      <pubDate>$(date -R)</pubDate>
+      <sparkle:version>${BUILD_NUMBER}</sparkle:version>
+      <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>${MINIMUM_SYSTEM}</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/${GITHUB_REPO}/releases/download/${TAG}/${DMG_NAME}"
+                 type="application/octet-stream"
+                 sparkle:edSignature="${ED_SIGNATURE}"
+                 length="${ED_LENGTH}" />
+    </item>
+  </channel>
+</rss>
+APPCAST_EOF
+
 if $PUBLISH_GITHUB; then
     cd "$REPO_ROOT"
     if gh release view "$TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
@@ -211,7 +276,7 @@ if $PUBLISH_GITHUB; then
     git push origin "refs/tags/$TAG"
     gh release create "$TAG" --repo "$GITHUB_REPO" --verify-tag \
         --title "SessionKeys $VERSION" --notes-file "$NOTES_PATH" \
-        "$DMG_PATH" "$CHECKSUM_PATH"
+        "$DMG_PATH" "$CHECKSUM_PATH" "$APPCAST_PATH"
 fi
 
 echo "Release complete:"

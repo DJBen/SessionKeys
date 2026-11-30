@@ -145,6 +145,8 @@ the calibration numbers for your screen.
    [latest release](https://github.com/DJBen/SessionKeys/releases/latest) and
    drag SessionKeys to Applications. It is signed and notarized, for Apple
    Silicon and Intel.
+   From version 0.2.1 the app keeps itself up to date: it looks for a new
+   version about once a day, and Settings has a **Check Now** button.
 2. Open it. Set-up walks through four steps:
    - **Accessibility**: needed to hold Fn for the talk key and to read the
      start of Claude's prompt box. System Settings opens with a helper that
@@ -283,7 +285,7 @@ python3 tests/test_link.py
 key required; see `.env.template`):
 
 ```bash
-scripts/release-macos.sh 0.1.0 --publish-github
+scripts/release-macos.sh 0.2.1 --publish-github
 ```
 
 **How the two halves talk.** The app sends one line of JSON per update with
@@ -293,8 +295,9 @@ list is at the top of `firmware/code.py`.
 
 ## Privacy
 
-- Everything stays on your Mac and the pad. The app makes no network
-  connections.
+- Everything stays on your Mac and the pad. The app's only network
+  connection is to GitHub, to look for a new version of itself; nothing
+  about you or your sessions is sent.
 - It reads Claude's local session files to build what the pad shows.
 - Text from Claude's prompt box is shown on the pad but never written to the
   log or to disk.

@@ -57,6 +57,16 @@ Add `--publish-github` to tag the commit and publish a GitHub release with
 the notes in `mac/ReleaseNotes/<version>.md`. It needs an App Store Connect
 API key in `.env` (see `.env.template`) and `create-dmg`.
 
+The app updates itself with [Sparkle](https://sparkle-project.org). The
+script signs the disk image with the Sparkle key and attaches `appcast.xml`
+to the release; installed copies read that file from the newest release
+about once a day, and Settings has a **Check Now** button. The private key
+is in the login Keychain of the Mac that makes releases (Sparkle's default
+`ed25519` entry, shared with BotSpeaker); keep a copy before moving to
+another Mac, because copies already installed only accept updates signed
+with it. Sparkle downloads without signing in, so updates only work while
+the repository and its releases are public.
+
 ## Notes
 
 - The app and the Python helper in `host/` must not run together: both would

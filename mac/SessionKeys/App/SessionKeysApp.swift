@@ -53,6 +53,7 @@ struct SessionKeysApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var updates: UpdateController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Under the unit tests the app is only a host: stay quiet.
@@ -66,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         AppModel.shared.start()
+        updates = UpdateController()
         if !Preferences.onboarded { showSetup() }
     }
 
@@ -88,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func showSettings() {
         if settingsWindow == nil {
-            let view = SettingsView(model: AppModel.shared) { [weak self] in self?.showSetup() }
+            let view = SettingsView(model: AppModel.shared, updates: updates) { [weak self] in self?.showSetup() }
             settingsWindow = makeWindow(title: "SessionKeys Settings", content: view, chrome: true)
         }
         present(settingsWindow)

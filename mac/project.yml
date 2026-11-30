@@ -11,6 +11,9 @@ packages:
   Permiso:
     url: https://github.com/zats/permiso
     revision: 77afe0eb5251d6da8756aac1b24e3c01c1433f87
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle.git
+    from: "2.9.4"
 targets:
   SessionKeys:
     type: application
@@ -19,6 +22,7 @@ targets:
       - SessionKeys
     dependencies:
       - package: Permiso
+      - package: Sparkle
     info:
       path: SessionKeys/Resources/Info.plist
       properties:
@@ -29,6 +33,12 @@ targets:
         LSApplicationCategoryType: public.app-category.developer-tools
         NSBluetoothAlwaysUsageDescription: SessionKeys talks to your pad over Bluetooth when it is not plugged in.
         NSHumanReadableCopyright: ""
+        # Updates: Sparkle reads the newest release's appcast.xml from GitHub
+        # and only installs a download signed with the matching private key
+        # (kept in the login Keychain of the Mac that makes releases).
+        SUEnableAutomaticChecks: true
+        SUFeedURL: https://github.com/DJBen/SessionKeys/releases/latest/download/appcast.xml
+        SUPublicEDKey: jFuJRoY5FukEDjnJ+6LLbk13MRI/7OVy1zV8hjTuF5A=
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.sessionkeys.SessionKeys
@@ -38,7 +48,7 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "0.2.0"
+        MARKETING_VERSION: "0.2.1"
         CURRENT_PROJECT_VERSION: "1"
   SessionKeysTests:
     type: bundle.unit-test

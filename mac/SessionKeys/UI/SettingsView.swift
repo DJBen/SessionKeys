@@ -3,6 +3,7 @@ import SwiftUI
 /// Settings: four short groups, one line each.
 struct SettingsView: View {
     @Bindable var model: AppModel
+    var updates: UpdateController?
     var showSetup: () -> Void
 
     @State private var pairing: AppModel.Pairing?
@@ -57,6 +58,11 @@ struct SettingsView: View {
                     Toggle("Sounds", isOn: $model.sounds)
                         .labelsHidden()
                         .toggleStyle(.switch)
+                }
+                SettingRow(symbol: "arrow.down.circle.fill", title: "Updates") {
+                    Button("Check Now") { updates?.checkForUpdates() }
+                        .disabled(updates?.canCheckForUpdates != true)
+                        .help("SessionKeys also looks for a new version by itself, about once a day.")
                 }
             }
 

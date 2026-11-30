@@ -1,5 +1,5 @@
 {
-  "originHash" : "74986f3647c4c75b15383e9ccc1db6fbf6af85e6b415d4e4365ac09d7f3a6171",
+  "originHash" : "50dc54978a6b75adfd18c3deaad5b9041a564296ffdfb97ef3ab2ec6b0992e23",
   "pins" : [
     {
       "identity" : "permiso",
@@ -7,6 +7,15 @@
       "location" : "https://github.com/zats/permiso",
       "state" : {
         "revision" : "77afe0eb5251d6da8756aac1b24e3c01c1433f87"
+      }
+    },
+    {
+      "identity" : "sparkle",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sparkle-project/Sparkle.git",
+      "state" : {
+        "revision" : "ab7d71291238df6e0492143b120c9b696a35f603",
+        "version" : "2.10.1"
       }
     }
   ],
