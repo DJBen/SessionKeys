@@ -49,10 +49,17 @@ The screen's main page changes by itself to match the session:
 | Talk | Pink | The talk key is held | |
 | Draft | Teal | Text is waiting in Claude's prompt box | Tap CLEAR or SEND |
 
-Tabs along the bottom give three more pages: **Plan** (the session's task
-list), **Steps** (recent tool calls) and **Queue** (your other sessions; tap
-one to open it). The pad returns to the main page when Claude asks something,
-finishes or gets stuck.
+Tabs along the bottom give four more pages: **Read** (Claude's whole answer),
+**Plan** (the session's task list), **Steps** (recent tool calls) and
+**Queue** (your other sessions; tap one to open it). The pad returns to the
+main page when Claude asks something, finishes or gets stuck.
+
+On the **Read** page, drag a finger up or down the text to scroll, or tap the
+lower half of the text for the next screenful and the upper half for the one
+before. A marker on the right edge shows how far through the answer you are.
+The answer stays on the Mac; the pad holds only the nine lines on screen and
+asks for others as you scroll, so a long answer costs the pad no extra
+memory. Over Bluetooth those lines travel hidden, like the prompt box text.
 
 The two keys:
 

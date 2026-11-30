@@ -283,6 +283,8 @@ final class Engine {
         var lastHeard = Date().timeIntervalSince1970
         var talkHeld = false
         var padPage = 0
+        var readTop = 0                             // the READ page: first line wanted,
+        var readKey = 0                             // and the answer it belongs to
         Log.write("allowed to press Fn: \(FnKey.allowed) - link: \(mode)")
         FnKey.set(false)                            // start from a known released state
 
@@ -305,7 +307,8 @@ final class Engine {
             }
             let now = Date().timeIntervalSince1970
             Spool.touchAlive()
-            let built = Sessions.build(Sessions.load(), now: now, page: padPage)
+            let built = Sessions.build(Sessions.load(), now: now, page: padPage,
+                                       readTop: readTop, readKey: readKey)
             let request = Spool.pendingRequest(now: now)
             summarise(built, request: request != nil)
 
@@ -350,15 +353,24 @@ final class Engine {
                     try? link.send(Sessions.json(object))
                 }
                 if payload != lastSent || now - lastSendTime > 2 {
+                    // Over Bluetooth the typed text ("dx") and the answer on
+                    // the READ page ("xx") travel hidden from other radios.
+                    var concealed = message
+                    var hiding = false
                     if let draft, let hidden = link.conceal(Data(draft.shown.utf8)) {
-                        // Over Bluetooth the typed text travels hidden ("dx").
-                        var concealed = message
                         concealed["d"] = nil
                         concealed["dx"] = hidden
-                        try link.send(Sessions.json(concealed))
-                    } else {
-                        try link.send(payload)
+                        hiding = true
                     }
+                    if var view = built.view, var reading = view["rd"] as? [String: Any],
+                       let words = reading["x"] as? String, let hidden = link.conceal(Data(words.utf8)) {
+                        reading["x"] = nil
+                        reading["xx"] = hidden
+                        view["rd"] = reading
+                        concealed["v"] = view
+                        hiding = true
+                    }
+                    try link.send(hiding ? Sessions.json(concealed) : payload)
                     lastSent = payload
                     lastSendTime = now
                 }
@@ -374,9 +386,14 @@ final class Engine {
                     lastHeard = Date().timeIntervalSince1970
                     for raw in lines {
                         if raw.first == 0x48 {      // "H": heartbeat, with the visible page
-                            let digits = String(decoding: raw.dropFirst(), as: UTF8.self)
-                                .trimmingCharacters(in: .whitespaces)
-                            padPage = Int(digits) ?? 0
+                            // "H<page>", or on the READ page "H4 <line> <answer>".
+                            let parts = String(decoding: raw.dropFirst(), as: UTF8.self)
+                                .split(whereSeparator: \.isWhitespace).map { Int($0) ?? 0 }
+                            padPage = parts.first ?? 0
+                            if parts.count == 3 {
+                                readTop = parts[1]
+                                readKey = parts[2]
+                            }
                             continue
                         }
                         let line = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)

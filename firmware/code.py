@@ -8,8 +8,13 @@
 #   IDLE     violet  nothing recent: a clock and the last result
 #   TALK     pink    while the talk key is held
 #   DRAFT    teal    text is waiting in Claude's prompt box: CLEAR and SEND
-# Tabs along the bottom also give PLAN, STEPS and QUEUE pages. The pad jumps
-# back to NOW when Claude asks something, finishes, or gets stuck.
+# Tabs along the bottom also give READ, PLAN, STEPS and QUEUE pages. The pad
+# jumps back to NOW when Claude asks something, finishes, or gets stuck.
+#
+# READ shows Claude's whole answer, nine lines at a time. Drag a finger up or
+# down the text to move through it, or tap the lower or upper half to turn a
+# page. The answer itself stays on the Mac: the pad only ever holds the nine
+# lines on screen, and asks for a different nine when you scroll.
 #
 #   Talk key     held = the Mac helper holds Fn (push-to-talk dictation)
 #   Jump key     opens Claude, or sends the prompt waiting in its box
@@ -17,14 +22,16 @@
 # The Mac helper (host/sessionkeys.py) sends one line of JSON per update:
 #   {"v": {"t","st","age","ph","act","plan":[done,total,step],"qr":[...],
 #          "nf","add","del","dur","idle","attn",
-#          "steps":[[text,code]],"hist":[...],"q":[{"t","st","age"}]},
+#          "steps":[[text,code]],"hist":[...],"q":[{"t","st","age"}],
+#          "rd":{"k": answer id,"n": lines in all,"at": first line shown,
+#                "x": the lines ("xx" = the same, hidden for Bluetooth)}},
 #    "p": {"id","tool","text","opts":[...]} or null}
 #    "d": start of the text in the prompt box ("dx" = the same, hidden for
 #         Bluetooth), "dn": its length in words}
 #   {"fx": "done" | "needs"}      flash the key lights
 # The pad answers with lines: "J", "T", "S", "Q <n>", "R <n>", "A <id>",
 # "D <id>", "O <id> <n>", "C" (clear the box), "X" (send it), "PTT1", "PTT0",
-# and "H<page>" as a heartbeat.
+# and "H<page>" as a heartbeat ("H4 <first line> <answer id>" on READ).
 #
 # The lines travel over USB, or over Bluetooth once a key is set up: see
 # padlink.py (which must be copied to the pad next to this file) and
@@ -39,9 +46,9 @@
 # empty. Otherwise the table of names has to grow half-way through start-up,
 # needs one unbroken 1.8 KB block, and by then the screen objects have cut
 # the free memory into smaller pieces ("memory allocation failed").
-for _n in range(200):
+for _n in range(230):
     globals()["_spare%d" % _n] = None
-for _n in range(200):
+for _n in range(230):
     del globals()["_spare%d" % _n]
 del _n
 
@@ -281,8 +288,12 @@ display.root_group = root
 BAND_H = 40
 TOP = 46                      # where page content starts, below the band
 TAB_Y, TAB_H = 278, 42
-TAB_NAMES = ("NOW", "PLAN", "STEPS", "QUEUE")
-NOW, PLAN, STEPS, QUEUE = range(4)
+NOW, PLAN, STEPS, QUEUE, READ = range(5)     # page numbers, as the Mac knows them
+TAB_NAMES = ("NOW", "READ", "PLAN", "STEPS", "QUEUE")
+TAB_PAGES = (NOW, READ, PLAN, STEPS, QUEUE)  # left to right along the bottom
+TAB_W = 96
+READ_ROWS = 9                 # lines of the answer on screen at once
+ROW_PX = 24                   # height of one of those lines
 
 # -- Coloured band across the top, shared by every page.
 band, band_palette = block(480, BAND_H, SCENES["off"][0], 0, 0)
@@ -420,7 +431,19 @@ for i in range(5):
     page_queue.append(row)
     queue_rows.append(row)
 
-pages = (page_now, page_plan, page_steps, page_queue)
+# -- READ page: Claude's answer, with a marker down the right edge showing
+#    how far through it you are.
+page_read = displayio.Group()
+read_body = text(2, 0xE0E0E0, 12, TOP, rows=READ_ROWS)
+read_thumb, _ = block(4, 28, GREY, 472, TOP)
+page_read.append(read_body)
+page_read.append(read_thumb)
+read_top = 0             # the first line wanted on screen
+read_at = 0              # the first line that is on screen
+read_total = 0           # lines in the whole answer
+read_key = 0             # which answer those numbers belong to
+
+pages = (page_now, page_plan, page_steps, page_queue, page_read)
 for group in pages:
     root.append(group)
     group.hidden = group is not page_now
@@ -429,8 +452,9 @@ page = NOW
 # -- Tabs
 tab_parts = []
 for i, name in enumerate(TAB_NAMES):
-    back, palette = block(118, TAB_H, 0x181818, i * 120 + 1, TAB_Y)
-    caption = text(2, GREY, i * 120 + 60, TAB_Y + TAB_H // 2, anchor=(0.5, 0.5), cols=5)
+    back, palette = block(92, TAB_H, 0x181818, i * TAB_W + 2, TAB_Y)
+    caption = text(2, GREY, i * TAB_W + TAB_W // 2, TAB_Y + TAB_H // 2, anchor=(0.5, 0.5),
+                   cols=5)
     caption.text = name
     root.append(back)
     root.append(caption)
@@ -556,9 +580,14 @@ def paint_band():
             left = ("PLAN  %d of %d done" % (plan[0], plan[1])) if plan and plan[1] else "NO TASK LIST"
         elif page == STEPS:
             left = "THIS TURN, NEWEST FIRST"
+        elif page == READ:
+            left = "ANSWER"
         else:
             left = "OTHER SESSIONS"
         right = ""
+        if page == READ and read_total:
+            right = "%d-%d of %d" % (read_at + 1, min(read_at + READ_ROWS, read_total),
+                                     read_total)
     stop = scene in ("work", "trouble") and page == NOW
     stop_button.hidden = stop_label.hidden = not stop
     band_right.anchored_position = (346 if stop else 434, 6)
@@ -566,8 +595,10 @@ def paint_band():
     band_right.text = right[:14]
     runner.hidden = scene not in ("work", "talk")
     for i, (palette, caption) in enumerate(tab_parts):
-        palette[0] = colour if i == page else 0x181818
-        caption.color = WHITE if i == page else (AMBER if i == QUEUE and attention else GREY)
+        tab = TAB_PAGES[i]
+        palette[0] = colour if tab == page else 0x181818
+        caption.color = WHITE if tab == page else (
+            AMBER if tab == QUEUE and attention else GREY)
 
 
 def render_now():
@@ -648,9 +679,21 @@ def render_now():
 
 def fill_page():
     """Write the text of the visible PLAN, STEPS or QUEUE page."""
-    global queue_count
+    global queue_count, read_top, read_at, read_total, read_key
     view = current_view() or {}
-    if page == PLAN:
+    if page == READ:
+        part = view.get("rd")
+        if part and part.get("n"):
+            if part["k"] != read_key:           # a different answer: start at its top
+                read_key, read_top = part["k"], part["at"]
+            read_total, read_at = part["n"], part["at"]
+            read_body.text = part.get("x", "")
+        else:
+            read_total = read_at = 0
+            read_body.text = "Nothing to read yet" if view else ""
+        place_thumb()
+        paint_band()
+    elif page == PLAN:
         steps = view.get("steps") or []
         for i, row in enumerate(plan_rows):
             if i < len(steps):
@@ -677,6 +720,35 @@ def fill_page():
                 row.color = GREY
 
 
+def place_thumb():
+    """Put the marker on the READ page's right edge where read_top says."""
+    spare = read_total - READ_ROWS
+    read_thumb.hidden = spare <= 0
+    if spare > 0:
+        read_thumb.y = TOP + (READ_ROWS * ROW_PX - 28) * min(read_top, spare) // spare
+
+
+def beat():
+    """Tell the Mac which page is showing, and on READ which lines are wanted."""
+    if page == READ:
+        send("H4 %d %d" % (read_top, read_key))
+    else:
+        send("H%d" % page)
+
+
+def scroll_read(lines):
+    """Move the READ page by this many lines. True if there was room to move."""
+    global read_top, scrolled
+    target = max(0, min(read_top + lines, read_total - READ_ROWS))
+    if target == read_top:
+        return False
+    read_top = target
+    scrolled = True
+    place_thumb()            # the marker moves at once; the text follows from the Mac
+    beat()
+    return True
+
+
 def show_page(index):
     global page
     # Empty the page being left so its text stops using memory.
@@ -688,10 +760,13 @@ def show_page(index):
     elif page == QUEUE:
         for row in queue_rows:
             row.text = ""
+    elif page == READ:
+        read_body.text = ""
     gc.collect()
-    if index != page:
-        send("H%d" % index)          # ask the Mac for this page's details now
+    changed = index != page
     page = index
+    if changed:
+        beat()                       # ask the Mac for this page's details now
     for i, group in enumerate(pages):
         group.hidden = i != index
     fill_page()
@@ -838,6 +913,9 @@ except Exception as error:
     touch = None
 touch_samples = []
 touch_idle = 0
+drag_anchor = None       # where the finger was when the READ page last moved
+drag_moved = False       # this press has scrolled, so it is not also a tap
+scrolled = False         # the READ page moved since the main loop last looked
 
 
 def scaled(colour, level):
@@ -858,9 +936,13 @@ def light_level(effect, now):
     return 0.0
 
 
-def read_tap():
-    """Return (x, y) once when a press ends, else None."""
-    global touch_samples, touch_idle
+def read_tap(drag=False):
+    """Return (x, y) once when a press ends, else None.
+
+    With drag, a finger sliding up or down moves the READ page as it goes,
+    one line for each line's height travelled, and that press is not a tap.
+    """
+    global touch_samples, touch_idle, drag_anchor, drag_moved
     if not touch:
         return None
     pressed = False
@@ -874,9 +956,33 @@ def read_tap():
         return None
     if pressed:
         touch_idle = 0
+        count = len(touch_samples)
+        if drag and count >= 4:
+            # The last three readings together, to steady a jittery screen.
+            y = touch_to_screen(sum(s[0] for s in touch_samples[-3:]) // 3,
+                                sum(s[1] for s in touch_samples[-3:]) // 3)[1]
+            if drag_anchor is None:
+                drag_anchor = y
+            else:
+                travel = drag_anchor - y        # finger up = later lines
+                # The first move needs a line and a half, so a tap that
+                # wobbles is still a tap.
+                if drag_moved or abs(travel) >= ROW_PX * 3 // 2:
+                    lines = int(travel / ROW_PX)
+                    if lines:
+                        drag_anchor -= lines * ROW_PX
+                        drag_moved = True
+                        scroll_read(lines)
+        if count > 90:                          # a long drag: keep the list short
+            del touch_samples[:45]
         return None
     touch_idle += 1
     if touch_idle < 3 or not touch_samples:
+        return None
+    drag_anchor = None
+    if drag_moved:
+        drag_moved = False
+        touch_samples = []
         return None
     samples = touch_samples[len(touch_samples) // 3:] or touch_samples
     touch_samples = []
@@ -916,8 +1022,13 @@ def handle_tap(x, y):
         return False
 
     if y >= TAB_Y - 4:
-        show_page(min(3, max(0, x // 120)))
+        show_page(TAB_PAGES[min(4, max(0, x // TAB_W))])
         return True
+    if page == READ:
+        # Lower half: the next screenful. Upper half: the one before. One
+        # line is kept from the last screenful so the place is not lost.
+        return scroll_read(READ_ROWS - 1 if y >= TOP + READ_ROWS * ROW_PX // 2
+                           else 1 - READ_ROWS)
     if page == NOW:
         if scene == "draft":
             # CLEAR and SEND act on the Mac's prompt box; other taps do nothing.
@@ -1019,6 +1130,9 @@ while True:
             flash_colour = AMBER if message["fx"] == "needs" else 0x00FF00
             flash_until = now + 1.8
         if "v" in message:
+            part = (message["v"] or {}).get("rd")
+            if part and "xx" in part:           # hidden from other radios
+                part["x"] = link.reveal(part.pop("xx"))
             dirty |= show_view(message.get("v"))
             dirty |= show_request(message.get("p"))
             if "dx" in message:                 # hidden from other radios
@@ -1089,7 +1203,10 @@ while True:
     slow_pass = now - last_slow_pass >= 0.03
     if slow_pass:
         last_slow_pass = now
-        tap = read_tap()
+        tap = read_tap(page == READ and ask.hidden and not was_dark)
+        if scrolled:
+            scrolled = False
+            used = dirty = True
         if tap:
             print("tap", tap[0], tap[1])
             used = True
@@ -1174,7 +1291,7 @@ while True:
     # let go of Fn quickly if the pad goes out of range in mid-sentence.
     if now - last_heartbeat > (0.5 if talk_down and link.ble else 2):
         last_heartbeat = now
-        send("H%d" % page)           # also tells the Mac which page is showing
+        beat()                       # also tells the Mac which page is showing
         if last_crash and connected:
             send("E " + last_crash)
             last_crash = None

@@ -35,7 +35,7 @@ ADVERT = (b"\x02\x01\x06"
           b"\x11\x07\x9e\xca\xdc\x24\x0e\xe5\xa9\xe0\x93\xf3\xa3\xb5\x01\x00\x40\x6e"
           b"\x09\x08SessKeys")
 CHUNK = 180          # most bytes in one Bluetooth packet, in either direction
-RX_BUFFER = 1024     # bytes from the Mac that can wait while the screen redraws
+RX_BUFFER = 2048     # bytes from the Mac that can wait while the screen redraws
 BACKLOG = 3000       # more unread bytes than this are thrown away (as before)
 PROVE_WITHIN = 5.0   # seconds a new connection has to prove it knows the key
 

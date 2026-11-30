@@ -246,6 +246,7 @@ enum Sessions {
         var stop: String?
         var interrupted = false
         var text = ""
+        var full = ""               // the same words, whole, for the pad's READ page
         var tool = ""
         var toolName = ""
         var question = ""
@@ -329,6 +330,7 @@ enum Sessions {
                     if type == "text", let words = block["text"] as? String,
                        !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         info.text = clip(asciiOnly(words), 200)
+                        info.full = clip(words, Reader.mostCharacters)
                         info.lastIsTool = false
                     } else if type == "tool_use" {
                         let name = block["name"] as? String ?? ""
@@ -406,6 +408,7 @@ enum Sessions {
                     info.ask = ""
                     info.choices = []
                     info.text = ""
+                    info.full = ""
                     info.tool = ""
                     info.lastIsTool = false
                 }
@@ -483,7 +486,10 @@ enum Sessions {
     }
 
     /// The preview of the current session, plus the queue of other sessions.
+    /// `readTop` and `readKey` are the line the pad's READ page wants at the
+    /// top, and the answer it believes it is scrolling through.
     static func build(_ sessions: [Session], now: Double, page: Int = 0,
+                      readTop: Int = 0, readKey: Int = 0,
                       quickReplies: [String] = []) -> Built {
         guard let current = sessions.first else { return Built() }
         let (status, age, info) = state(current, now)
@@ -529,6 +535,9 @@ enum Sessions {
             }
             if page == 2 {
                 view["hist"] = info.hist.suffix(8).reversed().map { clip($0, 37) }
+            }
+            if page == 4 {
+                view["rd"] = Reader.window(info.full, top: readTop, key: readKey)
             }
         }
         if status == "completed" || status == "stopped" {

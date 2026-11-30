@@ -79,6 +79,49 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(plan.map(\.state), ["completed", "completed", "completed"])
     }
 
+    func testAnAnswerIsCutIntoLinesForThePad() {
+        let answer = """
+        ## What changed
+
+        The pad now has a **READ** page \u{2014} see [the guide](https://example.com/a/long/address) for more.
+        - First point, which is long enough that it has to run on to a second line
+        - Caf\u{e9} \u{2192} done
+
+        ```swift
+        let x = 1
+        ```
+        """
+        XCTAssertEqual(Reader.lines(answer), [
+            "What changed",
+            "",
+            "The pad now has a READ page - see the",
+            "guide for more.",
+            "- First point, which is long enough",
+            "  that it has to run on to a second",
+            "  line",
+            "- Cafe -> done",
+            "",
+            "let x = 1",
+        ])
+        XCTAssertEqual(Reader.wrap(String(repeating: "x", count: 80), width: 38).map(\.count), [38, 38, 4])
+        XCTAssertEqual(Reader.lines(""), [])
+    }
+
+    func testThePadGetsOnlyTheLinesItAskedFor() {
+        let answer = (1...30).map { "Line \($0)" }.joined(separator: "\n")
+        let first = Reader.window(answer, top: 0, key: 0)
+        let key = first["k"] as? Int ?? 0
+        XCTAssertNotEqual(key, 0)
+        XCTAssertEqual(first["n"] as? Int, 30)
+        XCTAssertEqual(first["x"] as? String, (1...9).map { "Line \($0)" }.joined(separator: "\n"))
+        let later = Reader.window(answer, top: 12, key: key)
+        XCTAssertEqual(later["at"] as? Int, 12)
+        XCTAssertEqual((later["x"] as? String)?.hasPrefix("Line 13\n"), true)
+        XCTAssertEqual(Reader.window(answer, top: 500, key: key)["at"] as? Int, 21, "never past the last screenful")
+        XCTAssertEqual(Reader.window(answer, top: 12, key: key + 1)["at"] as? Int, 0, "a line number for another answer is ignored")
+        XCTAssertEqual(Reader.window("", top: 3, key: 0)["n"] as? Int, 0)
+    }
+
     func testATranscriptIsSummarised() throws {
         let path = NSTemporaryDirectory() + "sessionkeys-test-\(UUID().uuidString).jsonl"
         defer { try? FileManager.default.removeItem(atPath: path) }
